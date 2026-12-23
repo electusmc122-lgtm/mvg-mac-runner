@@ -148,6 +148,15 @@ class Handler(BaseHTTPRequestHandler):
 class TLSServer(ThreadingHTTPServer):
     daemon_threads = True
 
+    def server_bind(self):
+        # HTTPServer.server_bind calls socket.getfqdn() on the bind address,
+        # which does a reverse-DNS lookup that stalls on locked-down runners.
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
+
     def handle_error(self, request, client_address):
         import traceback
         slog(f"server error from {client_address}: {traceback.format_exc().splitlines()[-1]}")
