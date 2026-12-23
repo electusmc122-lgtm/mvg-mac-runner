@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
             [NSApplication sharedApplication];
             (void)CGMainDisplayID();
             Class ioCls = objc_getClass("IOSurface");
-            printf("[harness] IOSurface class=%p\n", (void *)ioCls);
+            printf("[harness] IOSurface class=%p\n", (__bridge void *)ioCls);
             if (ioCls) { [(id)ioCls class]; }
         } @catch (NSException *e) {
             printf("[harness] wakeprobe exception: %s\n", e.reason.UTF8String ?: "?");
