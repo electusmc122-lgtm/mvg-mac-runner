@@ -18,6 +18,7 @@
 #import <execinfo.h>
 #import <sys/syscall.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_region.h>
 #include <pthread.h>
 
