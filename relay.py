@@ -114,6 +114,9 @@ class Handler(BaseHTTPRequestHandler):
              f"upstream={up_status} resp={len(up_body)}B err={up_err}")
 
         if ARGS.dry_run:
+            if ARGS.dry_hold > 0:
+                slog(f"HOLD #{seq} sleeping {ARGS.dry_hold}s before dry response")
+                time.sleep(ARGS.dry_hold)
             self.send_response(200)
             self.send_header("Content-Type", "application/x-protobuf")
             self.send_header("Content-Length", "0")
@@ -172,6 +175,8 @@ def main():
     ap.add_argument("--dump", default="capture")
     ap.add_argument("--log", default="relay.log")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--dry-hold", type=float, default=0.0,
+                    help="seconds to hold the HTTP response open in --dry-run (gives the in-process memory scanner time)")
     ap.add_argument("--verbose", action="store_true")
     ARGS = ap.parse_args()
     host, _, port = ARGS.listen.partition(":")
