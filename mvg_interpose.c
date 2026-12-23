@@ -22,6 +22,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <errno.h>
 
 static int g_fd = -2;
 
@@ -146,10 +147,12 @@ static int g_in_strlen = 0;
 static size_t hook_strlen(const char *s) {
     if (!s) {
         if (!g_in_strlen) {
+            int saved_errno = errno;
             g_in_strlen = 1;
             ilog("[interpose] strlen(NULL) -> 0");
             log_bt("[interpose] strlen-bt");
             g_in_strlen = 0;
+            errno = saved_errno;
         }
         return 0;
     }
@@ -171,6 +174,7 @@ static connect_fn g_real_connect = NULL;
 
 static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     if (!g_real_connect) g_real_connect = (connect_fn)dlsym(RTLD_NEXT, "connect");
+    int saved_errno = errno;
     char where[160];
     where[0] = 0;
     if (addr) {
@@ -188,8 +192,12 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
             snprintf(where, sizeof(where), "af=%d", addr->sa_family);
         }
     }
+    ilog("[interpose] connect ENTER fd=%d %s", fd, where);
+    errno = saved_errno;
     int r = g_real_connect ? g_real_connect(fd, addr, len) : -1;
-    ilog("[interpose] connect(fd=%d, %s) -> %d", fd, where, r);
+    int call_errno = errno;
+    ilog("[interpose] connect(fd=%d, %s) -> %d errno=%d", fd, where, r, call_errno);
+    errno = call_errno;
     return r;
 }
 
@@ -199,9 +207,13 @@ static getaddrinfo_fn g_real_gai = NULL;
 static int hook_getaddrinfo(const char *node, const char *service,
                             const struct addrinfo *hints, struct addrinfo **res) {
     if (!g_real_gai) g_real_gai = (getaddrinfo_fn)dlsym(RTLD_NEXT, "getaddrinfo");
+    int saved_errno = errno;
+    ilog("[interpose] getaddrinfo ENTER node='%s' service='%s'",
+         node ? node : "(null)", service ? service : "(null)");
     int r = g_real_gai ? g_real_gai(node, service, hints, res) : EAI_FAIL;
-    ilog("[interpose] getaddrinfo(node='%s', service='%s') -> %d",
-         node ? node : "(null)", service ? service : "(null)", r);
+    int call_errno = errno;
+    ilog("[interpose] getaddrinfo(node='%s', service='%s') -> %d errno=%d",
+         node ? node : "(null)", service ? service : "(null)", r, call_errno);
     if (r == 0 && res && *res) {
         for (struct addrinfo *ai = *res; ai; ai = ai->ai_next) {
             char ip[INET6_ADDRSTRLEN] = "?";
@@ -213,6 +225,7 @@ static int hook_getaddrinfo(const char *node, const char *service,
             ilog("[interpose]   gai[%d] family=%d %s", ai->ai_socktype, ai->ai_family, ip);
         }
     }
+    errno = call_errno ? call_errno : saved_errno;
     return r;
 }
 
