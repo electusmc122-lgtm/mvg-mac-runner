@@ -86,6 +86,9 @@ jobs:
           if [ "$DEBUG_MODE" = "1" ]; then
             cat > lldb_cmds.txt <<'EOF'
           breakpoint set -n _MvgInit -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "memory read -c 6 -s 8 -fx $x0" -C "continue"
+          breakpoint set -n _CFBundleCreate -C "thread backtrace all" -C "register read x0 x1" -C "continue"
+          breakpoint set -n _CFBundleCopyExecutableURL -C "thread backtrace all" -C "register read x0" -C "continue"
+          breakpoint set -n _CFBundleGetVersionNumber -C "thread backtrace all" -C "register read x0" -C "continue"
           breakpoint set -n SecStaticCodeCreateWithPath -C "thread backtrace all" -C "register read x0 x1 x2" -C "expr -O -- (id)$x0" -C "continue"
           breakpoint set -n SecRequirementCreateWithString -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "expr -O -- (id)$x0" -C "continue"
           breakpoint set -n SecStaticCodeCheckValidity -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "continue"
