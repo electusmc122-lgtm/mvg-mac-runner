@@ -37,7 +37,7 @@ jobs:
           file mvg.framework/Versions/A/mvg
       - name: Build harness
         run: |
-          clang -fobjc-arc -g -O1 -Wl,-rpath,@executable_path -framework Foundation -framework AppKit -framework CoreGraphics -ldl -o mvg_harness mvg_harness.m
+          clang -fobjc-arc -g -O1 -Wl,-rpath,@executable_path -framework Foundation -framework AppKit -framework CoreGraphics -framework Security -framework CoreFoundation -ldl -o mvg_harness mvg_harness.m
           ls -l mvg_harness
       - name: Inspect signatures
         run: |
