@@ -135,6 +135,11 @@ int main(int argc, char **argv) {
         cfg.cb1 = cb1;
 
         atexit(on_exit_msg);
+        printf("[harness] interpose selftest...\n");
+        fflush(stdout);
+        OSStatus st = SecStaticCodeCheckValidityWithErrors(NULL, 0, NULL, NULL);
+        printf("[harness] selftest ret=%d\n", (int)st);
+        fflush(stdout);
         printf("[harness] calling MvgInit at %p cfg=%p\n", (void *)fn_init, (void *)&cfg);
         fflush(stdout);
         int r = fn_init(&cfg);
