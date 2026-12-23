@@ -137,11 +137,35 @@ static OSStatus hook_SecCodeCheckValidityWithErrors(SecCodeRef code, SecCSFlags 
     return errSecSuccess;
 }
 
+static __thread int g_in_strnlen = 0;
+
+static size_t hook_strnlen(const char *s, size_t maxlen) {
+    if (g_in_strnlen) {
+        if (!s) return 0;
+        size_t n = 0;
+        while (n < maxlen && s[n]) n++;
+        return n;
+    }
+    g_in_strnlen = 1;
+    if (!s) {
+        ilog("[interpose] strnlen(NULL, %zu) -> 0", maxlen);
+        log_bt("[interpose] strnlen-bt");
+        g_in_strnlen = 0;
+        return 0;
+    }
+    size_t n = 0;
+    while (n < maxlen && s[n]) n++;
+    g_in_strnlen = 0;
+    return n;
+}
+
 #define DYLD_INTERPOSE(_replacement, _replacee) \
+
     __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
     _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
         (const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee };
 
+DYLD_INTERPOSE(hook_strnlen, strnlen)
 DYLD_INTERPOSE(hook_exit, exit)
 DYLD_INTERPOSE(hook__exit, _exit)
 DYLD_INTERPOSE(hook__Exit, _Exit)
