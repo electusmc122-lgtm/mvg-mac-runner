@@ -137,18 +137,25 @@ static OSStatus hook_SecCodeCheckValidityWithErrors(SecCodeRef code, SecCSFlags 
     return errSecSuccess;
 }
 
-static int g_in_strnlen = 0;
+static int g_in_strlen = 0;
 
-static size_t hook_strnlen(const char *s, size_t maxlen) {
+static size_t hook_strlen(const char *s) {
     if (!s) {
-        if (!g_in_strnlen) {
-            g_in_strnlen = 1;
-            ilog("[interpose] strnlen(NULL, %zu) -> 0", maxlen);
-            log_bt("[interpose] strnlen-bt");
-            g_in_strnlen = 0;
+        if (!g_in_strlen) {
+            g_in_strlen = 1;
+            ilog("[interpose] strlen(NULL) -> 0");
+            log_bt("[interpose] strlen-bt");
+            g_in_strlen = 0;
         }
         return 0;
     }
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static size_t hook_strnlen(const char *s, size_t maxlen) {
+    if (!s) return 0;
     size_t n = 0;
     while (n < maxlen && s[n]) n++;
     return n;
@@ -159,6 +166,7 @@ static size_t hook_strnlen(const char *s, size_t maxlen) {
     _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
         (const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee };
 
+DYLD_INTERPOSE(hook_strlen, strlen)
 DYLD_INTERPOSE(hook_strnlen, strnlen)
 DYLD_INTERPOSE(hook_exit, exit)
 DYLD_INTERPOSE(hook__exit, _exit)
