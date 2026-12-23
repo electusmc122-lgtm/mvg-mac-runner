@@ -218,6 +218,25 @@ static void msleep(int ms) { usleep((useconds_t)ms * 1000); }
 
 static void on_exit_msg(void) { wlog("[harness] atexit fired"); }
 
+
+static void wake_boot_sequence(const char *phase) {
+    @try {
+        Class ioCls = objc_getClass("IOSurface");
+        wlog("[harness] wake(%s) IOSurface class=%p", phase, (__bridge void *)ioCls);
+        if (ioCls) { (void)[(id)ioCls class]; }
+        // Fresh IOSurface-prefixed class so the NSObject(NSPDInternal) +initialize hook
+        // fires even if IOSurface was already initialized earlier in the process.
+        Class probe = objc_allocateClassPair([NSObject class], "IOSurfaceMvgProbe", 0);
+        if (probe) {
+            objc_registerClassPair(probe);
+            (void)[(id)probe class];
+            wlog("[harness] wake(%s) probed IOSurfaceMvgProbe=%p", phase, (__bridge void *)probe);
+        }
+    } @catch (NSException *e) {
+        wlog("[harness] wake(%s) exception: %s", phase, e.reason.UTF8String ?: "?");
+    }
+}
+
 int main(int argc, char **argv) {
     g_log_fd = open("/tmp/mvg_harness_direct.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -237,18 +256,6 @@ int main(int argc, char **argv) {
         wlog("[harness] pid=%d fw=%s hosts=%s seconds=%d token_len=%zu logfd=%d",
              getpid(), fw_path, hosts, seconds, strlen(token), g_log_fd);
 
-        // Touch the graphics stack so the IOSurface class gets initialized and
-        // the framework's boot sequence hook has a chance to fire.
-        @try {
-            [NSApplication sharedApplication];
-            (void)CGMainDisplayID();
-            Class ioCls = objc_getClass("IOSurface");
-            wlog("[harness] IOSurface class=%p", (__bridge void *)ioCls);
-            if (ioCls) { (void)[(id)ioCls class]; }
-        } @catch (NSException *e) {
-            wlog("[harness] wakeprobe exception: %s", e.reason.UTF8String ?: "?");
-        }
-
         // Pre-fix bundle layout probing: is our reconstructed framework valid?
         wlog("[harness] pre-dlopen codesign self-test via SecStaticCodeCheckValidity with real lib");
         // NOTE: calls made from this image are NOT interposed (the interposing
@@ -263,6 +270,18 @@ int main(int argc, char **argv) {
         }
         wlog("[harness] dlopen ok %p", h);
         log_addr("[harness] dlopen handle", h);
+
+        // Framework image is now loaded (its NSObject category is installed). Touch the
+        // graphics stack so IOSurface gets initialized and the boot-sequence hook can fire.
+        wake_boot_sequence("post-dlopen");
+        @try {
+            [NSApplication sharedApplication];
+            (void)CGMainDisplayID();
+        } @catch (NSException *e) {
+            wlog("[harness] appkit wake exception: %s", e.reason.UTF8String ?: "?");
+        }
+        wake_boot_sequence("post-appkit");
+        msleep(1500);
 
         int (*fn_init)(MvgInitCfg *) = (int (*)(MvgInitCfg *))dlsym(h, "MvgInit");
         int (*fn_login)(const MvgLoginInfo *) = (int (*)(const MvgLoginInfo *))dlsym(h, "MvgRegisterLogin");
