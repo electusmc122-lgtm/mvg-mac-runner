@@ -17,6 +17,9 @@
 #import <signal.h>
 #import <execinfo.h>
 #import <sys/syscall.h>
+#include <mach/mach.h>
+#include <mach/vm_region.h>
+#include <pthread.h>
 
 // ------------------------------------------------------------------ logging
 // Raw write(2) logging so nothing is lost when the framework calls _exit()
@@ -237,6 +240,179 @@ static void wake_boot_sequence(const char *phase) {
     }
 }
 
+// ------------------------------------------------------------------ auth plaintext scanner
+// The framework serializes AuthenticationRequest into a protobuf buffer before
+// sealing it. While the relay holds the HTTP response open, scan our own
+// writable memory for the game_token JWT; the only hit preceded within ~120
+// bytes by "idfv;" is the serialized AuthenticationRequest.
+static const unsigned char *g_scan_tok = NULL;
+static size_t g_scan_tok_len = 0;
+static volatile int g_scan_found = 0;
+static volatile int g_scan_stop = 0;
+
+static int write_file_raw(const char *path, const void *data, size_t n) {
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    const unsigned char *p = (const unsigned char *)data;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(fd);
+    return (int)off;
+}
+
+static size_t pb_prefix_len(const unsigned char *buf, size_t avail) {
+    size_t pos = 0, last_good = 0;
+    while (pos < avail) {
+        uint64_t key = 0; int shift = 0, ok = 0;
+        while (pos < avail && shift < 64) {
+            unsigned char b = buf[pos++];
+            key |= (uint64_t)(b & 0x7f) << shift;
+            if (!(b & 0x80)) { ok = 1; break; }
+            shift += 7;
+        }
+        if (!ok || (key >> 3) == 0 || (key >> 3) > 15) break;
+        int wire = (int)(key & 7);
+        if (wire == 0) {
+            shift = 0; ok = 0;
+            while (pos < avail && shift < 64) {
+                unsigned char b = buf[pos++];
+                if (!(b & 0x80)) { ok = 1; break; }
+                shift += 7;
+            }
+            if (!ok) break;
+        } else if (wire == 2) {
+            uint64_t len = 0; shift = 0; ok = 0;
+            while (pos < avail && shift < 64) {
+                unsigned char b = buf[pos++];
+                len |= (uint64_t)(b & 0x7f) << shift;
+                if (!(b & 0x80)) { ok = 1; break; }
+                shift += 7;
+            }
+            if (!ok || len > (uint64_t)(avail - pos)) break;
+            pos += (size_t)len;
+        } else if (wire == 1) {
+            if (avail - pos < 8) break;
+            pos += 8;
+        } else if (wire == 5) {
+            if (avail - pos < 4) break;
+            pos += 4;
+        } else {
+            break;
+        }
+        last_good = pos;
+    }
+    return last_good;
+}
+
+static int try_auth_candidate(const unsigned char *buf, size_t total, size_t tok_off, uint64_t abs_base) {
+    size_t lo = tok_off > 240 ? tok_off - 240 : 0;
+    for (size_t j = tok_off; j > lo; ) {
+        j--;
+        if (j + 5 > total) continue;
+        if (buf[j] == 'i' && buf[j+1] == 'd' && buf[j+2] == 'f' && buf[j+3] == 'v' && buf[j+4] == ';') {
+            if (j < 2 || buf[j-2] != 0x0A) continue;
+            const unsigned char *cand = buf + (j - 2);
+            size_t avail = total - (j - 2);
+            if (avail > 8192) avail = 8192;
+            size_t plen = pb_prefix_len(cand, avail);
+            if (plen < 512 || plen > 4096) continue;
+            uint64_t addr = abs_base + (uint64_t)(j - 2);
+            wlog("[scan] AuthenticationRequest plaintext at 0x%llx len=%zu", (unsigned long long)addr, plen);
+            int w = write_file_raw("/tmp/mvg_auth_plain.bin", cand, plen);
+            wlog("[scan] wrote /tmp/mvg_auth_plain.bin (%d bytes)", w);
+            for (size_t o = 0; o < plen; o += 64) {
+                char line[256];
+                int pos = snprintf(line, sizeof(line), "[scan] %04zx ", o);
+                for (size_t k = 0; k < 64 && o + k < plen; k++) {
+                    pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%02x", cand[o + k]);
+                }
+                wlog("%s", line);
+            }
+            g_scan_found = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int scan_token_pass(void) {
+    mach_port_t task = mach_task_self();
+    vm_address_t region = 0;
+    natural_t depth = 0;
+    const size_t CHUNK = 1024 * 1024;
+    size_t bufsz = CHUNK + g_scan_tok_len + 16;
+    unsigned char *buf = (unsigned char *)malloc(bufsz);
+    if (!buf) return 0;
+    while (1) {
+        vm_size_t size = 0;
+        struct vm_region_submap_info_64 info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        memset(&info, 0, sizeof(info));
+        kern_return_t kr = vm_region_recurse_64(task, &region, &size, &depth,
+                                                (vm_region_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)
+            && size >= g_scan_tok_len && size <= (vm_size_t)1024ULL * 1024 * 1024) {
+            vm_address_t a = region;
+            vm_address_t end = region + size;
+            size_t carry = 0;
+            while (a < end && !g_scan_found) {
+                size_t n = (size_t)((end - a) > CHUNK ? CHUNK : (end - a));
+                mach_vm_size_t out = 0;
+                kern_return_t r2 = mach_vm_read_overwrite(task, (mach_vm_address_t)a,
+                                                          (mach_vm_size_t)n,
+                                                          (mach_vm_address_t)(buf + carry), &out);
+                size_t got = (r2 == KERN_SUCCESS) ? (size_t)out : 0;
+                if (got) {
+                    size_t total = carry + got;
+                    uint64_t base = (uint64_t)(a - carry);
+                    for (size_t i = 0; i + g_scan_tok_len <= total && !g_scan_found; ) {
+                        size_t k = i;
+                        int found = 0;
+                        for (; k + g_scan_tok_len <= total; k++) {
+                            if (buf[k] == g_scan_tok[0] && memcmp(buf + k, g_scan_tok, g_scan_tok_len) == 0) {
+                                found = 1;
+                                break;
+                            }
+                        }
+                        if (!found) break;
+                        try_auth_candidate(buf, total, k, base);
+                        i = k + 1;
+                    }
+                    if (total >= g_scan_tok_len) {
+                        carry = g_scan_tok_len - 1;
+                        memmove(buf, buf + total - carry, carry);
+                    } else {
+                        carry = total;
+                    }
+                } else {
+                    carry = 0;
+                }
+                a += n;
+            }
+        }
+        region += size;
+    }
+    free(buf);
+    return g_scan_found;
+}
+
+static void *auth_scan_thread(void *arg) {
+    (void)arg;
+    for (int pass = 0; pass < 1500 && !g_scan_found && !g_scan_stop; pass++) {
+        scan_token_pass();
+        if (g_scan_found) break;
+        usleep(5000);
+    }
+    if (!g_scan_found) wlog("[scan] gave up after passes without finding plaintext");
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     g_log_fd = open("/tmp/mvg_harness_direct.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -323,6 +499,12 @@ int main(int argc, char **argv) {
             wlog("[harness] no state 7 after %d ms; proceeding to login anyway", waited);
         }
 
+        g_scan_tok = (const unsigned char *)token;
+        g_scan_tok_len = strlen(token);
+        {
+            pthread_t scan_th;
+            if (pthread_create(&scan_th, NULL, auth_scan_thread, NULL) == 0) pthread_detach(scan_th);
+        }
         MvgLoginInfo li;
         li.game_token = token;
         li.gateway_hosts = hosts;
