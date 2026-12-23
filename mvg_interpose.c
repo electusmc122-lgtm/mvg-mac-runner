@@ -236,8 +236,9 @@ static int hook_getaddrinfo(const char *node, const char *service,
 
 DYLD_INTERPOSE(hook_strlen, strlen)
 DYLD_INTERPOSE(hook_strnlen, strnlen)
-DYLD_INTERPOSE(hook_connect, connect)
-DYLD_INTERPOSE(hook_getaddrinfo, getaddrinfo)
+/* connect/getaddrinfo interpose disabled: adding these two tuples made the
+   framework take a ud2 trap at mvg+0x5560a3 right after MvgInit returns.
+   Relay.log is the egress witness now. */
 DYLD_INTERPOSE(hook_exit, exit)
 DYLD_INTERPOSE(hook__exit, _exit)
 DYLD_INTERPOSE(hook__Exit, _Exit)
