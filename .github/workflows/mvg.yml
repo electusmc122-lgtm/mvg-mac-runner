@@ -99,9 +99,12 @@ jobs:
           EOF
               openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -config openssl.cnf
               sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain cert.pem
-              python3 relay.py --listen 127.0.0.1:8443 --target eu2.vg.ac.pvp.net:443 --cert cert.pem --key key.pem --dump capture --log relay.log &
+              python3 -u relay.py --listen 127.0.0.1:8443 --target eu2.vg.ac.pvp.net:443 --cert cert.pem --key key.pem --dump capture --log relay.log --dry-run > relay.out 2> relay.err &
               RELAY_PID=$!
               sleep 1
+              echo "relay pid=$RELAY_PID alive=$(kill -0 "$RELAY_PID" 2>/dev/null && echo yes || echo no)"
+              lsof -nP -iTCP:8443 -sTCP:LISTEN 2>&1 || true
+              cat relay.out relay.err 2>/dev/null || true
               ;;
           esac
           if [ "$DEBUG_MODE" = "1" ]; then
@@ -126,7 +129,7 @@ jobs:
         run: |
           mkdir -p artifacts
           cp -f /tmp/mvg_harness_direct.log /tmp/mvg_interpose.log artifacts/ 2>/dev/null || true
-          cp -f harness.log relay.log capture.jsonl capture-*.bin resp-*.bin artifacts/ 2>/dev/null || true
+          cp -f harness.log relay.log relay.out relay.err capture.jsonl capture-*.bin resp-*.bin artifacts/ 2>/dev/null || true
           { find "$HOME/Library/Application Support" "$HOME/Library/Caches" "$HOME/Library/Logs" "$GITHUB_WORKSPACE" /tmp -maxdepth 6 -type f \( -iname '*mvg*log*' -o -iname 'mvg_log*' \) 2>/dev/null || true; } > artifacts/mvg_log_paths.txt
           cat artifacts/mvg_log_paths.txt || true
           i=0
