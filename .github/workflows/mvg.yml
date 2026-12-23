@@ -18,14 +18,14 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Unpack mvg.framework
         run: |
           mkdir -p mvg.framework/Versions/A/Resources
-          gunzip -c mvg_x86_64.gz > mvg.framework/Versions/A/mvg
+          gunzip -c mvg_arm64.gz > mvg.framework/Versions/A/mvg
           chmod +x mvg.framework/Versions/A/mvg
           cp mvg_info.plist mvg.framework/Versions/A/Resources/Info.plist
           ln -sfn A mvg.framework/Versions/Current
@@ -81,14 +81,14 @@ jobs:
           esac
           if [ "$DEBUG_MODE" = "1" ]; then
             cat > lldb_cmds.txt <<'EOF'
-          breakpoint set -n _MvgInit -C "thread backtrace all" -C "register read rdi rsi rdx rcx" -C "memory read -c 6 -s 8 -fx $rdi" -C "continue"
-          breakpoint set -n SecStaticCodeCreateWithPath -C "thread backtrace all" -C "register read rdi rsi rdx" -C "expr -O -- (id)$rdi" -C "continue"
-          breakpoint set -n SecRequirementCreateWithString -C "thread backtrace all" -C "register read rdi rsi rdx rcx" -C "expr -O -- (id)$rdi" -C "continue"
-          breakpoint set -n SecStaticCodeCheckValidity -C "thread backtrace all" -C "register read rdi rsi rdx rcx" -C "continue"
-          breakpoint set -n SecStaticCodeCheckValidityWithErrors -C "thread backtrace all" -C "register read rdi rsi rdx rcx" -C "continue"
-          breakpoint set -n SecCodeCopySigningInformation -C "thread backtrace all" -C "register read rdi rsi rdx" -C "continue"
-          breakpoint set -n exit -C "thread backtrace all" -C "register read rdi" -C "continue"
-          breakpoint set -n _exit -C "thread backtrace all" -C "register read rdi" -C "continue"
+          breakpoint set -n _MvgInit -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "memory read -c 6 -s 8 -fx $x0" -C "continue"
+          breakpoint set -n SecStaticCodeCreateWithPath -C "thread backtrace all" -C "register read x0 x1 x2" -C "expr -O -- (id)$x0" -C "continue"
+          breakpoint set -n SecRequirementCreateWithString -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "expr -O -- (id)$x0" -C "continue"
+          breakpoint set -n SecStaticCodeCheckValidity -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "continue"
+          breakpoint set -n SecStaticCodeCheckValidityWithErrors -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "continue"
+          breakpoint set -n SecCodeCopySigningInformation -C "thread backtrace all" -C "register read x0 x1 x2" -C "continue"
+          breakpoint set -n exit -C "thread backtrace all" -C "register read x0" -C "continue"
+          breakpoint set -n _exit -C "thread backtrace all" -C "register read x0" -C "continue"
           breakpoint set -n abort -C "thread backtrace all" -C "continue"
           run
           EOF
