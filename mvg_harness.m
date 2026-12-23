@@ -4,12 +4,47 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Security/Security.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+
+// Riot's framework validates its own code signature inside MvgInit and calls
+// _exit(45) when the verification fails. Interpose the Security checks so the
+// harness can see what is validated and keep the framework alive.
+static OSStatus hook_SecStaticCodeCheckValidity(SecStaticCodeRef code, SecCSFlags flags, SecRequirementRef requirement) {
+    printf("[hook] SecStaticCodeCheckValidity(code=%p flags=0x%x req=%p) -> errSecSuccess\n",
+           (void *)code, (unsigned)flags, (void *)requirement);
+    fflush(stdout);
+    return errSecSuccess;
+}
+
+static OSStatus hook_SecStaticCodeCheckValidityWithErrors(SecStaticCodeRef code, SecCSFlags flags,
+                                                           SecRequirementRef requirement, CFErrorRef *errors) {
+    char buf[512];
+    buf[0] = 0;
+    CFStringRef rs = NULL;
+    if (requirement && SecRequirementCopyString(requirement, kSecCSDefaultFlags, &rs) == errSecSuccess && rs) {
+        CFStringGetCString(rs, buf, sizeof(buf), kCFStringEncodingUTF8);
+        CFRelease(rs);
+    }
+    printf("[hook] SecStaticCodeCheckValidityWithErrors(code=%p flags=0x%x req=%p '%s') -> errSecSuccess\n",
+           (void *)code, (unsigned)flags, (void *)requirement, buf);
+    fflush(stdout);
+    return errSecSuccess;
+}
+
+#define DYLD_INTERPOSE(_replacement, _replacee) \
+    __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
+    _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
+        (const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee };
+
+DYLD_INTERPOSE(hook_SecStaticCodeCheckValidity, SecStaticCodeCheckValidity)
+DYLD_INTERPOSE(hook_SecStaticCodeCheckValidityWithErrors, SecStaticCodeCheckValidityWithErrors)
 
 typedef void (*state_cb_t)(int);
 
