@@ -137,25 +137,20 @@ static OSStatus hook_SecCodeCheckValidityWithErrors(SecCodeRef code, SecCSFlags 
     return errSecSuccess;
 }
 
-static __thread int g_in_strnlen = 0;
+static int g_in_strnlen = 0;
 
 static size_t hook_strnlen(const char *s, size_t maxlen) {
-    if (g_in_strnlen) {
-        if (!s) return 0;
-        size_t n = 0;
-        while (n < maxlen && s[n]) n++;
-        return n;
-    }
-    g_in_strnlen = 1;
     if (!s) {
-        ilog("[interpose] strnlen(NULL, %zu) -> 0", maxlen);
-        log_bt("[interpose] strnlen-bt");
-        g_in_strnlen = 0;
+        if (!g_in_strnlen) {
+            g_in_strnlen = 1;
+            ilog("[interpose] strnlen(NULL, %zu) -> 0", maxlen);
+            log_bt("[interpose] strnlen-bt");
+            g_in_strnlen = 0;
+        }
         return 0;
     }
     size_t n = 0;
     while (n < maxlen && s[n]) n++;
-    g_in_strnlen = 0;
     return n;
 }
 
