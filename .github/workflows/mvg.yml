@@ -61,6 +61,16 @@ jobs:
           codesign -d --entitlements :- mvg_harness 2>&1 || true
           echo "=== load commands ==="
           otool -l mvg.framework/Versions/A/mvg | grep -A8 -E 'LC_CODE_SIGNATURE|LC_BUILD_VERSION|LC_ID_DYLIB' | head -60 || true
+      - name: Probe CodeResources format
+        run: |
+          rm -rf /tmp/fwtest.framework
+          cp -R mvg.framework /tmp/fwtest.framework
+          codesign --force --sign - --timestamp=none /tmp/fwtest.framework 2>&1 || true
+          find /tmp/fwtest.framework -name CodeResources | while read -r f; do
+            echo "=== $f ==="
+            shasum -a 256 "$f"
+            cat "$f"
+          done
       - name: Relay + run
         env:
           MVG_TOKEN: ${{ secrets.MAC_TOKEN }}
