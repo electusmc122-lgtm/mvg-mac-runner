@@ -10,18 +10,22 @@ on:
         description: 'seconds to keep the session alive after login'
         default: '240'
         required: false
+      debug:
+        description: 'run under lldb with exit/abort breakpoints (1/0)'
+        default: '1'
+        required: false
 permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Unpack mvg.framework
         run: |
           mkdir -p mvg.framework/Versions/A/Resources
-          gunzip -c mvg_arm64.gz > mvg.framework/Versions/A/mvg
+          gunzip -c mvg_x86_64.gz > mvg.framework/Versions/A/mvg
           chmod +x mvg.framework/Versions/A/mvg
           cp mvg_info.plist mvg.framework/Versions/A/Resources/Info.plist
           ln -sfn A mvg.framework/Versions/Current
@@ -29,15 +33,17 @@ jobs:
           file mvg.framework/Versions/A/mvg
       - name: Build harness
         run: |
-          clang -fobjc-arc -O1 -framework Foundation -framework AppKit -framework CoreGraphics -ldl -o mvg_harness mvg_harness.m
+          clang -fobjc-arc -g -O1 -Wl,-rpath,@executable_path -framework Foundation -framework AppKit -framework CoreGraphics -ldl -o mvg_harness mvg_harness.m
           ls -l mvg_harness
       - name: Relay + run
         env:
           MVG_TOKEN: ${{ secrets.MAC_TOKEN }}
           GW_HOSTS: ${{ inputs.gateway_hosts }}
           RUN_SECONDS: ${{ inputs.run_seconds }}
+          DEBUG_MODE: ${{ inputs.debug }}
         run: |
           set -u
+          echo "::add-mask::$MVG_TOKEN"
           mkdir -p artifacts
           RELAY_PID=""
           case "$GW_HOSTS" in
@@ -54,7 +60,6 @@ jobs:
           basicConstraints=CA:TRUE
           keyUsage=digitalSignature,keyEncipherment,keyCertSign
           EOF
-              # LibreSSL (macOS runner) has no -addext; config file works on both.
               openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -config openssl.cnf
               sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain cert.pem
               python3 relay.py --listen 127.0.0.1:8443 --target eu2.vg.ac.pvp.net:443 --cert cert.pem --key key.pem --dump capture --log relay.log &
@@ -62,7 +67,35 @@ jobs:
               sleep 1
               ;;
           esac
-          ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" "$RUN_SECONDS" 2>&1 | tee harness.log || true
+          if [ "$DEBUG_MODE" = "1" ]; then
+            cat > lldb_cmds.txt <<'EOF'
+          breakpoint set -n MvgInit
+          breakpoint set -n exit
+          breakpoint set -n _exit
+          breakpoint set -n abort
+          run
+          thread backtrace all
+          register read rdi rsi rdx rcx
+          memory read -c 6 -s 8 -fx $rdi
+          image lookup -a $pc
+          continue
+          thread backtrace all
+          register read rdi rsi rdx rcx r8 r9
+          image lookup -a $pc
+          continue
+          thread backtrace all
+          register read rdi rsi rdx rcx r8 r9
+          image lookup -a $pc
+          continue
+          thread backtrace all
+          register read rdi rsi rdx rcx r8 r9
+          image lookup -a $pc
+          continue
+          EOF
+            lldb -b -s lldb_cmds.txt -- ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" 10 2>&1 | tee harness.log || true
+          else
+            ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" "$RUN_SECONDS" 2>&1 | tee harness.log || true
+          fi
           if [ -n "$RELAY_PID" ]; then kill "$RELAY_PID" 2>/dev/null || true; fi
       - name: Collect logs
         if: always()
