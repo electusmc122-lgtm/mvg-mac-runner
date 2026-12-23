@@ -48,6 +48,8 @@ jobs:
           clang -dynamiclib -g -O0 -fno-omit-frame-pointer -framework Security -framework CoreFoundation -o mvg_interpose.dylib mvg_interpose.c
           ls -l mvg_harness mvg_interpose.dylib
           nm -m mvg_interpose.dylib | grep -i interpose | head -20 || true
+          nm -n mvg_interpose.dylib > interpose_nm.txt || true
+          head -80 interpose_nm.txt || true
       - name: Inspect signatures
         run: |
           echo "=== mvg binary ==="
@@ -103,6 +105,7 @@ jobs:
               RELAY_PID=$!
               sleep 1
               echo "relay pid=$RELAY_PID alive=$(kill -0 "$RELAY_PID" 2>/dev/null && echo yes || echo no)"
+              ps -o pid,ppid,stat,etime,command -p "$RELAY_PID" 2>&1 || true
               lsof -nP -iTCP:8443 -sTCP:LISTEN 2>&1 || true
               cat relay.out relay.err 2>/dev/null || true
               ;;
@@ -129,7 +132,7 @@ jobs:
         run: |
           mkdir -p artifacts
           cp -f /tmp/mvg_harness_direct.log /tmp/mvg_interpose.log artifacts/ 2>/dev/null || true
-          cp -f harness.log relay.log relay.out relay.err capture.jsonl capture-*.bin resp-*.bin artifacts/ 2>/dev/null || true
+          cp -f harness.log relay.log relay.out relay.err capture.jsonl capture-*.bin resp-*.bin interpose_nm.txt artifacts/ 2>/dev/null || true
           { find "$HOME/Library/Application Support" "$HOME/Library/Caches" "$HOME/Library/Logs" "$GITHUB_WORKSPACE" /tmp -maxdepth 6 -type f \( -iname '*mvg*log*' -o -iname 'mvg_log*' \) 2>/dev/null || true; } > artifacts/mvg_log_paths.txt
           cat artifacts/mvg_log_paths.txt || true
           i=0
