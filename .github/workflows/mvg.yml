@@ -34,17 +34,21 @@ jobs:
           cp mvg_info.plist mvg.framework/Versions/A/Resources/Info.plist
           ln -sfn A mvg.framework/Versions/Current
           ln -sfn Versions/Current/mvg mvg.framework/mvg
+          ln -sfn Versions/Current/Resources mvg.framework/Resources
           file mvg.framework/Versions/A/mvg
+          find mvg.framework -maxdepth 4 -ls
       - name: Build harness
         run: |
-          clang -fobjc-arc -g -O1 -Wl,-rpath,@executable_path -framework Foundation -framework AppKit -framework CoreGraphics -framework Security -framework CoreFoundation -ldl -o mvg_harness mvg_harness.m
+          clang -fobjc-arc -g -O0 -fno-omit-frame-pointer -Wl,-rpath,@executable_path -framework Foundation -framework AppKit -framework CoreGraphics -framework Security -framework CoreFoundation -ldl -o mvg_harness mvg_harness.m
           ls -l mvg_harness
+          nm -m mvg_harness | grep -i interpose | head -20 || true
       - name: Inspect signatures
         run: |
           echo "=== mvg binary ==="
           file mvg.framework/Versions/A/mvg
           codesign -dv --verbose=4 mvg.framework/Versions/A/mvg 2>&1 || true
           codesign --verify --strict --verbose=4 mvg.framework/Versions/A/mvg 2>&1 || true
+          codesign --verify --strict --verbose=4 mvg.framework 2>&1 || true
           codesign -d --entitlements :- mvg.framework/Versions/A/mvg 2>&1 || true
           echo "=== harness ==="
           codesign -dv --verbose=4 mvg_harness 2>&1 || true
@@ -61,6 +65,7 @@ jobs:
           set -u
           echo "::add-mask::$MVG_TOKEN"
           mkdir -p artifacts
+          rm -f /tmp/mvg_harness_direct.log
           RELAY_PID=""
           case "$GW_HOSTS" in
             127.0.0.1*|localhost*)
@@ -85,29 +90,23 @@ jobs:
           esac
           if [ "$DEBUG_MODE" = "1" ]; then
             cat > lldb_cmds.txt <<'EOF'
-          breakpoint set -n _MvgInit -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "memory read -c 6 -s 8 -fx $x0" -C "continue"
-          breakpoint set -n _CFBundleCreate -C "thread backtrace all" -C "register read x0 x1" -C "continue"
-          breakpoint set -n _CFBundleCopyExecutableURL -C "thread backtrace all" -C "register read x0" -C "continue"
-          breakpoint set -n _CFBundleGetVersionNumber -C "thread backtrace all" -C "register read x0" -C "continue"
-          breakpoint set -n SecStaticCodeCreateWithPath -C "thread backtrace all" -C "register read x0 x1 x2" -C "expr -O -- (id)$x0" -C "continue"
-          breakpoint set -n SecRequirementCreateWithString -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "expr -O -- (id)$x0" -C "continue"
-          breakpoint set -n SecStaticCodeCheckValidity -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "continue"
-          breakpoint set -n SecStaticCodeCheckValidityWithErrors -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "continue"
-          breakpoint set -n SecCodeCopySigningInformation -C "thread backtrace all" -C "register read x0 x1 x2" -C "continue"
-          breakpoint set -n exit -C "thread backtrace all" -C "register read x0" -C "continue"
+          breakpoint set -n _MvgInit -C "thread backtrace all" -C "register read x0 x1 x2 x3" -C "continue"
           breakpoint set -n _exit -C "thread backtrace all" -C "register read x0" -C "continue"
-          breakpoint set -n abort -C "thread backtrace all" -C "continue"
+          breakpoint set -n __exit -C "thread backtrace all" -C "register read x0" -C "continue"
+          breakpoint set -n _abort -C "thread backtrace all" -C "continue"
           run
           EOF
             lldb -b -s lldb_cmds.txt -- ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" 10 2>&1 | tee harness.log || true
           else
-            ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" "$RUN_SECONDS" 2>&1 | tee harness.log || true
+            ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" "$RUN_SECONDS" 2>&1 | tee harness.log
+            echo "HARNESS_EXIT=${PIPESTATUS[0]}" | tee -a harness.log
           fi
           if [ -n "$RELAY_PID" ]; then kill "$RELAY_PID" 2>/dev/null || true; fi
       - name: Collect logs
         if: always()
         run: |
           mkdir -p artifacts
+          cp -f /tmp/mvg_harness_direct.log artifacts/ 2>/dev/null || true
           cp -f harness.log relay.log capture.jsonl capture-*.bin resp-*.bin artifacts/ 2>/dev/null || true
           { find "$HOME/Library/Application Support" "$HOME/Library/Caches" "$HOME/Library/Logs" "$GITHUB_WORKSPACE" /tmp -maxdepth 6 -type f \( -iname '*mvg*log*' -o -iname 'mvg_log*' \) 2>/dev/null || true; } > artifacts/mvg_log_paths.txt
           cat artifacts/mvg_log_paths.txt || true
