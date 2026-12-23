@@ -43,6 +43,8 @@ static void cb1(int s) {
 
 static void msleep(int ms) { usleep((useconds_t)ms * 1000); }
 
+static void on_exit_msg(void) { printf("[harness] atexit fired\n"); fflush(stdout); }
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 4) {
@@ -97,6 +99,9 @@ int main(int argc, char **argv) {
         cfg.u24 = 1;
         cfg.cb1 = cb1;
 
+        atexit(on_exit_msg);
+        printf("[harness] calling MvgInit at %p cfg=%p\n", (void *)fn_init, (void *)&cfg);
+        fflush(stdout);
         int r = fn_init(&cfg);
         printf("[harness] MvgInit -> %d\n", r);
         fflush(stdout);
