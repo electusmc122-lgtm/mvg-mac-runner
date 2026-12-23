@@ -82,7 +82,6 @@ jobs:
           echo "::add-mask::$MVG_TOKEN"
           mkdir -p artifacts
           rm -f /tmp/mvg_harness_direct.log /tmp/mvg_interpose.log
-          export DYLD_INSERT_LIBRARIES="$PWD/mvg_interpose.dylib"
           RELAY_PID=""
           case "$GW_HOSTS" in
             127.0.0.1*|localhost*)
@@ -118,7 +117,7 @@ jobs:
             } > lldb_cmds.txt
             lldb -b -s lldb_cmds.txt -- ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" 10 2>&1 | tee harness.log || true
           else
-            ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" "$RUN_SECONDS" 2>&1 | tee harness.log
+            DYLD_INSERT_LIBRARIES="$PWD/mvg_interpose.dylib" ./mvg_harness ./mvg.framework/mvg "$GW_HOSTS" "$RUN_SECONDS" 2>&1 | tee harness.log
             echo "HARNESS_EXIT=${PIPESTATUS[0]}" | tee -a harness.log
           fi
           if [ -n "$RELAY_PID" ]; then kill "$RELAY_PID" 2>/dev/null || true; fi
