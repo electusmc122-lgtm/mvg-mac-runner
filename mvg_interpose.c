@@ -18,6 +18,10 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 static int g_fd = -2;
 
@@ -161,6 +165,57 @@ static size_t hook_strnlen(const char *s, size_t maxlen) {
     return n;
 }
 
+/* Network egress tracer: every connect()/getaddrinfo() the framework issues. */
+typedef int (*connect_fn)(int, const struct sockaddr *, socklen_t);
+static connect_fn g_real_connect = NULL;
+
+static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (!g_real_connect) g_real_connect = (connect_fn)dlsym(RTLD_NEXT, "connect");
+    char where[160];
+    where[0] = 0;
+    if (addr) {
+        if (addr->sa_family == AF_INET) {
+            const struct sockaddr_in *s = (const struct sockaddr_in *)addr;
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &s->sin_addr, ip, sizeof(ip));
+            snprintf(where, sizeof(where), "%s:%u", ip, ntohs(s->sin_port));
+        } else if (addr->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)addr;
+            char ip[INET6_ADDRSTRLEN];
+            inet_ntop(AF_INET6, &s->sin6_addr, ip, sizeof(ip));
+            snprintf(where, sizeof(where), "[%s]:%u", ip, ntohs(s->sin6_port));
+        } else {
+            snprintf(where, sizeof(where), "af=%d", addr->sa_family);
+        }
+    }
+    int r = g_real_connect ? g_real_connect(fd, addr, len) : -1;
+    ilog("[interpose] connect(fd=%d, %s) -> %d", fd, where, r);
+    return r;
+}
+
+typedef int (*getaddrinfo_fn)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+static getaddrinfo_fn g_real_gai = NULL;
+
+static int hook_getaddrinfo(const char *node, const char *service,
+                            const struct addrinfo *hints, struct addrinfo **res) {
+    if (!g_real_gai) g_real_gai = (getaddrinfo_fn)dlsym(RTLD_NEXT, "getaddrinfo");
+    int r = g_real_gai ? g_real_gai(node, service, hints, res) : EAI_FAIL;
+    ilog("[interpose] getaddrinfo(node='%s', service='%s') -> %d",
+         node ? node : "(null)", service ? service : "(null)", r);
+    if (r == 0 && res && *res) {
+        for (struct addrinfo *ai = *res; ai; ai = ai->ai_next) {
+            char ip[INET6_ADDRSTRLEN] = "?";
+            if (ai->ai_family == AF_INET) {
+                inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, ip, sizeof(ip));
+            } else if (ai->ai_family == AF_INET6) {
+                inet_ntop(AF_INET6, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, ip, sizeof(ip));
+            }
+            ilog("[interpose]   gai[%d] family=%d %s", ai->ai_socktype, ai->ai_family, ip);
+        }
+    }
+    return r;
+}
+
 #define DYLD_INTERPOSE(_replacement, _replacee) \
     __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
     _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
@@ -168,6 +223,8 @@ static size_t hook_strnlen(const char *s, size_t maxlen) {
 
 DYLD_INTERPOSE(hook_strlen, strlen)
 DYLD_INTERPOSE(hook_strnlen, strnlen)
+DYLD_INTERPOSE(hook_connect, connect)
+DYLD_INTERPOSE(hook_getaddrinfo, getaddrinfo)
 DYLD_INTERPOSE(hook_exit, exit)
 DYLD_INTERPOSE(hook__exit, _exit)
 DYLD_INTERPOSE(hook__Exit, _Exit)
