@@ -25,6 +25,9 @@
 #include <errno.h>
 #include <stdint.h>
 #include <malloc/malloc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
 
 static int g_fd = -2;
 
@@ -291,6 +294,100 @@ static int write_all_raw(const char *path, const void *data, size_t len) {
     return (int)off;
 }
 
+static int safe_read_mem_i(uint64_t addr, void *out, size_t len) {
+    mach_vm_size_t got = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)addr,
+                                              (mach_vm_size_t)len, (mach_vm_address_t)out, &got);
+    return kr == KERN_SUCCESS && got == len;
+}
+
+static unsigned char g_hbn_mods[64][256];
+static int g_hbn_count = 0;
+static unsigned char g_hbn_buf[1024 * 1024];
+
+static void hbn_candidate(uint64_t a, uint64_t dptr, int32_t top, int32_t dmax, int32_t flags) {
+    if (top != 32 || dmax < 32 || dmax > 128 || !dptr || (dptr & 7)) return;
+    uint64_t words[32];
+    if (!safe_read_mem_i(dptr, words, sizeof(words))) return;
+    if (!(words[31] & 0x8000000000000000ULL)) return;
+    if ((words[0] & 1) == 0) return;
+    unsigned char mod[256];
+    for (int k = 0; k < 32; k++) {
+        uint64_t w = words[31 - k];
+        for (int b = 0; b < 8; b++) mod[k * 8 + b] = (unsigned char)(w >> (56 - 8 * b));
+    }
+    for (int i = 0; i < g_hbn_count; i++) {
+        if (memcmp(g_hbn_mods[i], mod, 256) == 0) return;
+    }
+    if (g_hbn_count >= 64) return;
+    int idx = g_hbn_count++;
+    memcpy(g_hbn_mods[idx], mod, 256);
+    char p[128];
+    snprintf(p, sizeof(p), "/tmp/mvg_hbn_%d.mod", idx);
+    write_all_raw(p, mod, 256);
+    ilog("[interpose] hbn tag=%d #%d bignum=0x%llx d=0x%llx top=%d dmax=%d flags=%d mod0=%02x%02x%02x%02x%02x%02x%02x%02x",
+         tag, idx, (unsigned long long)a, (unsigned long long)dptr, top, dmax, flags,
+         mod[0], mod[1], mod[2], mod[3], mod[4], mod[5], mod[6], mod[7]);
+}
+
+/* Scan all readable RW (and small RO non-exec) mappings for OpenSSL
+ * bignum_st { BN_ULONG *d; int top; int dmax; int neg; int flags; } with a
+ * 2048-bit odd modulus. This finds the live RSA modulus regardless of which
+ * struct holds it. */
+static void hbn_scan(int tag) {
+    mach_port_t task = mach_task_self();
+    vm_address_t region = 0;
+    natural_t depth = 0;
+    const size_t CHUNK = sizeof(g_hbn_buf);
+    int regions = 0;
+    size_t scanned = 0;
+    while (1) {
+        vm_size_t size = 0;
+        struct vm_region_submap_info_64 info;
+        memset(&info, 0, sizeof(info));
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = vm_region_recurse_64(task, &region, &size, &depth,
+                                                (vm_region_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        int wr = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+        int ro = (info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_EXECUTE)
+                 && size >= 4096 && size <= (vm_size_t)8ULL * 1024 * 1024;
+        if ((wr || ro) && size >= 48 && size <= (vm_size_t)128ULL * 1024 * 1024) {
+            regions++;
+            vm_address_t a = region, end = region + size;
+            while (a < end) {
+                size_t n = (size_t)((end - a) > CHUNK ? CHUNK : (end - a));
+                mach_vm_size_t out = 0;
+                kern_return_t r2 = mach_vm_read_overwrite(task, (mach_vm_address_t)a, (mach_vm_size_t)n,
+                                                          (mach_vm_address_t)g_hbn_buf, &out);
+                size_t got = (r2 == KERN_SUCCESS) ? (size_t)out : 0;
+                if (got) {
+                    scanned += got;
+                    for (size_t i = 0; i + 24 <= got; i += 8) {
+                        int32_t top = 0, dmax = 0, neg = 0, flags = 0;
+                        memcpy(&top, g_hbn_buf + i + 8, 4);
+                        if (top != 32) continue;
+                        memcpy(&dmax, g_hbn_buf + i + 12, 4);
+                        if (dmax < 32 || dmax > 128) continue;
+                        memcpy(&neg, g_hbn_buf + i + 16, 4);
+                        if (neg != 0) continue;
+                        memcpy(&flags, g_hbn_buf + i + 20, 4);
+                        if (flags & ~0x0f) continue;
+                        uint64_t dptr = 0;
+                        memcpy(&dptr, g_hbn_buf + i, 8);
+                        uint64_t cand = (uint64_t)(a + i);
+                        if ((cand & 7) == 0) hbn_candidate(cand, dptr, top, dmax, flags);
+                    }
+                }
+                a += n;
+            }
+        }
+        region += size;
+    }
+    ilog("[interpose] hbn-scan tag=%d done regions=%d scanned=%zuMB found_total=%d", tag, regions, scanned >> 20, g_hbn_count);
+}
+
 static void check_auth_buffer(const void *ptr, size_t alloc_size) {
     if (!ptr || alloc_size < 128) return;
     const unsigned char *b = (const unsigned char *)ptr;
@@ -315,6 +412,7 @@ static void check_auth_buffer(const void *ptr, size_t alloc_size) {
              plen, path, wr, pa);
         log_hexdump("auth", b, lim);
         log_bt("[interpose] cap-bt");
+        hbn_scan(1);
         return;
     }
     if (has_idfv || has_kc) {
