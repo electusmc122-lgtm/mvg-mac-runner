@@ -83,7 +83,7 @@ jobs:
           set -u
           echo "::add-mask::$MVG_TOKEN"
           mkdir -p artifacts
-          rm -f /tmp/mvg_harness_direct.log /tmp/mvg_interpose.log /tmp/mvg_auth_plain.bin /tmp/mvg_memkey_*.bin /tmp/mvg_mempem_*.bin
+          rm -f /tmp/mvg_harness_direct.log /tmp/mvg_interpose.log /tmp/mvg_auth_plain.bin /tmp/mvg_memkey_*.bin /tmp/mvg_keyctx_*.bin /tmp/mvg_mempem_*.bin
           RELAY_PID=""
           case "$GW_HOSTS" in
             127.0.0.1*|localhost*)
@@ -132,7 +132,7 @@ jobs:
         run: |
           mkdir -p artifacts
           cp -f /tmp/mvg_harness_direct.log /tmp/mvg_interpose.log /tmp/mvg_auth_plain.bin artifacts/ 2>/dev/null || true
-          cp -f /tmp/mvg_memkey_*.bin /tmp/mvg_mempem_*.bin artifacts/ 2>/dev/null || true
+          cp -f /tmp/mvg_memkey_*.bin /tmp/mvg_keyctx_*.bin /tmp/mvg_mempem_*.bin artifacts/ 2>/dev/null || true
           cp -f harness.log relay.log relay.out relay.err capture.jsonl capture-*.bin resp-*.bin interpose_nm.txt artifacts/ 2>/dev/null || true
           { find "$HOME/Library/Application Support" "$HOME/Library/Caches" "$HOME/Library/Logs" "$GITHUB_WORKSPACE" /tmp -maxdepth 6 -type f \( -iname '*mvg*log*' -o -iname 'mvg_log*' \) 2>/dev/null || true; } > artifacts/mvg_log_paths.txt
           cat artifacts/mvg_log_paths.txt || true
