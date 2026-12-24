@@ -28,6 +28,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_region.h>
+#include <sys/mman.h>
 
 static int g_fd = -2;
 
@@ -185,10 +186,13 @@ static volatile int g_capture_limbs = 0;
 static volatile int g_auth_found = 0;
 static int g_cap_seq = 0;
 
+static void install_rsa_hook(void);
+
 /* Called by the harness to bracket the MvgRegisterLogin .. state=5 window. */
 __attribute__((visibility("default"))) void mvg_interpose_set_limbs(int on) {
     g_capture_limbs = on;
     ilog("[interpose] capture_limbs=%d", on);
+    if (on) install_rsa_hook();
 }
 
 static int mem_has(const unsigned char *b, size_t n, const char *needle, size_t *off_out) {
@@ -404,6 +408,26 @@ static void hbn_scan(int tag) {
 static unsigned char g_lmods[1024][256];
 static int g_lmod_count = 0;
 
+static void log_cand_frames(int idx) {
+    void *frames[40];
+    int n = backtrace(frames, 40);
+    char line[1024];
+    int p = snprintf(line, sizeof(line), "[interpose] limb-frames #%d", idx);
+    int shown = 0;
+    for (int i = 0; i < n && shown < 14; i++) {
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        if (dladdr(frames[i], &di) && di.dli_fbase && di.dli_fname &&
+            strstr(di.dli_fname, "mvg.framework")) {
+            if (p < 950)
+                p += snprintf(line + p, sizeof(line) - (size_t)p, " %lx",
+                              (unsigned long)((char *)frames[i] - (char *)di.dli_fbase));
+            shown++;
+        }
+    }
+    ilog("%s", line);
+}
+
 static void check_rsa_limbs(const void *ptr, size_t sz) {
     if (sz < 256 || sz > 640) return;
     uint64_t w[32];
@@ -436,7 +460,130 @@ static void check_rsa_limbs(const void *ptr, size_t sz) {
     ilog("[interpose] limb #%d freesz=%zu addr=%p caller=%p(%s+0x%lx) mod0=%02x%02x%02x%02x%02x%02x%02x%02x",
          idx, sz, ptr, ret, fn, roff,
          mod[0], mod[1], mod[2], mod[3], mod[4], mod[5], mod[6], mod[7]);
+    log_cand_frames(idx);
     if (idx == 0) log_bt("[interpose] limb-bt");
+}
+
+/* ---- Direct inline hook of rsa_ossl_public_encrypt inside mvg.framework.
+ * rsa_pkcs1_ossl_meth ("OpenSSL PKCS#1 RSA", file off 0x126d730) stores
+ * rsa_pub_enc = mvg+0xa095b0. The EVP OAEP path (pkey_rsa_encrypt) ends in
+ * RSA_public_encrypt(..., rsa, RSA_NO_PADDING) -> rsa->meth->rsa_pub_enc,
+ * so patching that entry gives us the live RSA* and rsa->n / rsa->e.
+ * rsa_st (1.1.1): pad(4) ver(4) meth(8) engine(8) n(8) e(8) -> n @ +0x18.
+ * bignum_st: d(8) top(4) dmax(4) neg(4) flags(4). */
+static int g_rsa_hook_installed = 0;
+static int (*g_orig_rsa_pub_enc)(int, const unsigned char *, unsigned char *, void *, int) = NULL;
+static volatile int g_rsa_calls = 0;
+
+static int hook_rsa_pub_enc(int flen, const unsigned char *from, unsigned char *to, void *rsa, int padding) {
+    int seq = __sync_fetch_and_add(&g_rsa_calls, 1);
+    void *bn = NULL, *be = NULL;
+    if (rsa) {
+        bn = *(void **)((char *)rsa + 0x18);
+        be = *(void **)((char *)rsa + 0x20);
+    }
+    if (bn) {
+        unsigned char *dptr = *(unsigned char **)bn;
+        int top = *(int *)((char *)bn + 8);
+        int dmax = *(int *)((char *)bn + 12);
+        int neg = *(int *)((char *)bn + 16);
+        int flags = *(int *)((char *)bn + 20);
+        ilog("[interpose] rsa-pub-enc #%d flen=%d pad=%d n={d=%p top=%d dmax=%d neg=%d flags=%d} e=%p",
+             seq, flen, padding, dptr, top, dmax, neg, flags, be);
+        if (dptr && top > 0 && top <= 64) {
+            int nbytes = top * 8;
+            unsigned char *buf = (unsigned char *)malloc((size_t)nbytes);
+            if (buf) {
+                for (int k = 0; k < top; k++) {
+                    uint64_t w = 0;
+                    memcpy(&w, dptr + k * 8, 8);
+                    for (int b = 0; b < 8; b++)
+                        buf[(top - 1 - k) * 8 + b] = (unsigned char)(w >> (56 - 8 * b));
+                }
+                int off = 0;
+                while (off < nbytes - 1 && buf[off] == 0) off++;
+                int mlen = nbytes - off;
+                char path[128];
+                snprintf(path, sizeof(path), "/tmp/mvg_server_%d.mod", seq);
+                write_all_raw(path, buf + off, (size_t)mlen);
+                char hx[96]; int hp = 0;
+                for (int i = 0; i < 24 && i < mlen && hp < 70; i++)
+                    hp += snprintf(hx + hp, sizeof(hx) - (size_t)hp, "%02x", buf[off + i]);
+                unsigned long long esmall = 0; int etop = 0;
+                if (be) {
+                    unsigned char *ed = *(unsigned char **)be;
+                    etop = *(int *)((char *)be + 8);
+                    if (ed && etop > 0 && etop <= 4)
+                        memcpy(&esmall, ed, (size_t)(etop * 8 < 8 ? etop * 8 : 8));
+                }
+                ilog("[interpose] server-mod #%d len=%d e_top=%d e_val=%llu first=%s", seq, mlen, etop, esmall, hx);
+                free(buf);
+            }
+        }
+    }
+    if (from && flen > 0 && flen <= 512 && seq < 8) {
+        char hx[96]; int hp = 0;
+        for (int i = 0; i < 24 && i < flen && hp < 80; i++)
+            hp += snprintf(hx + hp, sizeof(hx) - (size_t)hp, "%02x", from[i]);
+        ilog("[interpose] rsa-pub-enc #%d in[%d]=%s", seq, flen, hx);
+    }
+    int r = g_orig_rsa_pub_enc(flen, from, to, rsa, padding);
+    if (to && r > 0 && seq < 8) {
+        char hx[80]; int hp = 0;
+        for (int i = 0; i < 16 && i < r && hp < 70; i++)
+            hp += snprintf(hx + hp, sizeof(hx) - (size_t)hp, "%02x", to[i]);
+        ilog("[interpose] rsa-pub-enc #%d ret=%d out=%s", seq, r, hx);
+    }
+    return r;
+}
+
+static void install_rsa_hook(void) {
+    if (g_rsa_hook_installed) return;
+    Dl_info di;
+    memset(&di, 0, sizeof(di));
+    void *sym = dlsym(RTLD_DEFAULT, "MvgInit");
+    if (!sym) sym = dlsym(RTLD_DEFAULT, "MvgRegisterLogin");
+    if (!sym || !dladdr(sym, &di) || !di.dli_fbase) {
+        ilog("[interpose] rsa-hook: mvg base not found sym=%p", sym);
+        return;
+    }
+    unsigned char *base = (unsigned char *)di.dli_fbase;
+    unsigned char *target = base + 0xa095b0;
+    static const unsigned char expect[12] = { 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57,
+                                              0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
+    if (memcmp(target, expect, 12) != 0) {
+        ilog("[interpose] rsa-hook: prologue mismatch at %p: %02x %02x %02x %02x %02x %02x %02x %02x",
+             target, target[0], target[1], target[2], target[3],
+             target[4], target[5], target[6], target[7]);
+        return;
+    }
+    unsigned char *tramp = (unsigned char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (tramp == MAP_FAILED) {
+        ilog("[interpose] rsa-hook: mmap failed errno=%d", errno);
+        return;
+    }
+    memcpy(tramp, expect, 12);
+    tramp[12] = 0x48; tramp[13] = 0xb8;
+    uint64_t back = (uint64_t)(uintptr_t)(target + 12);
+    memcpy(tramp + 14, &back, 8);
+    tramp[22] = 0xff; tramp[23] = 0xe0;
+    g_orig_rsa_pub_enc = (int (*)(int, const unsigned char *, unsigned char *, void *, int))tramp;
+
+    uintptr_t page = (uintptr_t)target & ~(uintptr_t)0xfff;
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, 4096, 0,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        ilog("[interpose] rsa-hook: vm_protect failed kr=%d", kr);
+        return;
+    }
+    unsigned char patch[12] = { 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0 };
+    uint64_t hp = (uint64_t)(uintptr_t)&hook_rsa_pub_enc;
+    memcpy(patch + 2, &hp, 8);
+    memcpy(target, patch, 12);
+    __builtin___clear_cache((char *)target, (char *)target + 12);
+    g_rsa_hook_installed = 1;
+    ilog("[interpose] rsa-hook installed base=%p target=%p tramp=%p", base, target, tramp);
 }
 
 static void check_auth_buffer(const void *ptr, size_t alloc_size) {
