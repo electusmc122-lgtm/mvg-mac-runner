@@ -181,8 +181,15 @@ static size_t hook_strnlen(const char *s, size_t maxlen) {
  *   field 5 client_rsa_public_key -> base64 SPKI starting "MIIBIjAN..."
  *   field 1 machine_id -> observed format (iOS: "idfv;<IDFV>||kcidfv;<HMAC>")
  * No timing race. Backtrace of the freeing call reveals the mvg seal path. */
+static volatile int g_capture_limbs = 0;
 static volatile int g_auth_found = 0;
 static int g_cap_seq = 0;
+
+/* Called by the harness to bracket the MvgRegisterLogin .. state=5 window. */
+__attribute__((visibility("default"))) void mvg_interpose_set_limbs(int on) {
+    g_capture_limbs = on;
+    ilog("[interpose] capture_limbs=%d", on);
+}
 
 static int mem_has(const unsigned char *b, size_t n, const char *needle, size_t *off_out) {
     size_t nl = strlen(needle);
@@ -388,6 +395,50 @@ static void hbn_scan(int tag) {
     ilog("[interpose] hbn-scan tag=%d done regions=%d scanned=%zuMB found_total=%d", tag, regions, scanned >> 20, g_hbn_count);
 }
 
+/* ---- RSA modulus limb-buffer capture while the auth window is open.
+ * If OpenSSL parses the embedded server pubkey per request, its BIGNUM limb
+ * array (32 x BN_ULONG = 256 B, little-endian words) is malloc'd and freed
+ * around the RSA operation. Inspect freed blocks >=256 B whose first 32
+ * words look like an odd 2048-bit modulus (top bit set). The client keypair
+ * modulus is known from the plaintext f5, the server modulus is persistent. */
+static unsigned char g_lmods[96][256];
+static int g_lmod_count = 0;
+
+static void check_rsa_limbs(const void *ptr, size_t sz) {
+    if (sz < 256 || sz > 640) return;
+    uint64_t w[32];
+    memcpy(w, ptr, 256);
+    if (!(w[31] & 0x8000000000000000ULL)) return;
+    if ((w[0] & 1) == 0) return;
+    unsigned char mod[256];
+    for (int k = 0; k < 32; k++) {
+        uint64_t x = w[31 - k];
+        for (int b = 0; b < 8; b++) mod[k * 8 + b] = (unsigned char)(x >> (56 - 8 * b));
+    }
+    for (int i = 0; i < g_lmod_count; i++) {
+        if (memcmp(g_lmods[i], mod, 256) == 0) return;
+    }
+    if (g_lmod_count >= 96) return;
+    int idx = g_lmod_count++;
+    memcpy(g_lmods[idx], mod, 256);
+    char p[128];
+    snprintf(p, sizeof(p), "/tmp/mvg_lmod_%d.mod", idx);
+    write_all_raw(p, mod, 256);
+    void *ret = __builtin_return_address(0);
+    Dl_info di;
+    memset(&di, 0, sizeof(di));
+    unsigned long roff = 0;
+    const char *fn = "?";
+    if (dladdr(ret, &di) && di.dli_fbase) {
+        roff = (unsigned long)((char *)ret - (char *)di.dli_fbase);
+        fn = di.dli_fname ? di.dli_fname : "?";
+    }
+    ilog("[interpose] limb #%d freesz=%zu addr=%p caller=%p(%s+0x%lx) mod0=%02x%02x%02x%02x%02x%02x%02x%02x",
+         idx, sz, ptr, ret, fn, roff,
+         mod[0], mod[1], mod[2], mod[3], mod[4], mod[5], mod[6], mod[7]);
+    if (idx == 0) log_bt("[interpose] limb-bt");
+}
+
 static void check_auth_buffer(const void *ptr, size_t alloc_size) {
     if (!ptr || alloc_size < 128) return;
     const unsigned char *b = (const unsigned char *)ptr;
@@ -438,6 +489,7 @@ static void hook_free(void *ptr) {
         malloc_zone_t *zone = malloc_zone_from_ptr(ptr);
         if (zone) {
             size_t sz = malloc_size(ptr);
+            if (g_capture_limbs && sz >= 256 && sz <= 640) check_rsa_limbs(ptr, sz);
             if (sz >= 128 && sz <= 65536) check_auth_buffer(ptr, sz);
         }
         t_in_free_hook = 0;
