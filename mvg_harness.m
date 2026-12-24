@@ -403,44 +403,236 @@ static int scan_token_pass(void) {
     return g_scan_found;
 }
 
+// Direct scan for the serialized AuthenticationRequest: field 1 starts with
+// 0x0A <len> "idfv;". We validate the full protobuf (fields 1 machine_id,
+// 4 game_token JWT, 5 client RSA SPKI base64) and dump the exact buffer.
+static size_t idfv_pb_len(const unsigned char *b, size_t avail) {
+    size_t pos = 0, last = 0;
+    int have1 = 0, have4 = 0, have5 = 0, first = 1;
+    while (pos < avail) {
+        uint64_t key = 0;
+        int shift = 0, ok = 0;
+        while (pos < avail && shift < 64) {
+            unsigned char c = b[pos++];
+            key |= (uint64_t)(c & 0x7f) << shift;
+            if (!(c & 0x80)) { ok = 1; break; }
+            shift += 7;
+        }
+        if (!ok || (key >> 3) == 0 || (key >> 3) > 31) break;
+        unsigned field = (unsigned)(key >> 3);
+        unsigned wire = (unsigned)(key & 7);
+        if (wire == 0) {
+            shift = 0; ok = 0;
+            while (pos < avail && shift < 64) {
+                unsigned char c = b[pos++];
+                if (!(c & 0x80)) { ok = 1; break; }
+                shift += 7;
+            }
+            if (!ok) break;
+        } else if (wire == 1) {
+            if (avail - pos < 8) break;
+            pos += 8;
+        } else if (wire == 5) {
+            if (avail - pos < 4) break;
+            pos += 4;
+        } else if (wire == 2) {
+            uint64_t len = 0;
+            shift = 0; ok = 0;
+            while (pos < avail && shift < 64) {
+                unsigned char c = b[pos++];
+                len |= (uint64_t)(c & 0x7f) << shift;
+                if (!(c & 0x80)) { ok = 1; break; }
+                shift += 7;
+            }
+            if (!ok || len > (uint64_t)(avail - pos)) break;
+            const unsigned char *val = b + pos;
+            if (field == 1) {
+                if (first) {
+                    if (!(len >= 6 && memcmp(val, "idfv;", 5) == 0)) break;
+                    have1 = 1;
+                } else if (len >= 6 && memcmp(val, "idfv;", 5) == 0) {
+                    have1 = 1;
+                }
+            } else if (field == 4) {
+                if (len >= 64 && val[0] == 'e' && val[1] == 'y' && val[2] == 'J') have4 = 1;
+            } else if (field == 5) {
+                if (len >= 200 && len <= 600 && val[0] == 'M' && val[1] == 'I' &&
+                    val[2] == 'I' && val[3] == 'B') have5 = 1;
+            }
+            pos += (size_t)len;
+        } else {
+            break;
+        }
+        first = 0;
+        last = pos;
+    }
+    if (!(have1 && have4 && have5)) return 0;
+    if (last < 512 || last > 8192) return 0;
+    return last;
+}
+
+static int scan_idfv_pass(void) {
+    mach_port_t task = mach_task_self();
+    vm_address_t region = 0;
+    natural_t depth = 0;
+    const size_t CHUNK = 1024 * 1024;
+    const size_t OVER = 8192;
+    unsigned char *buf = (unsigned char *)malloc(CHUNK + OVER + 64);
+    if (!buf) return 0;
+    while (1) {
+        vm_size_t size = 0;
+        struct vm_region_submap_info_64 info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        memset(&info, 0, sizeof(info));
+        kern_return_t kr = vm_region_recurse_64(task, &region, &size, &depth,
+                                                (vm_region_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)
+            && size >= 128 && size <= (vm_size_t)128ULL * 1024 * 1024) {
+            vm_address_t a = region;
+            vm_address_t end = region + size;
+            size_t carry = 0;
+            while (a < end && !g_scan_found) {
+                size_t n = (size_t)((end - a) > CHUNK ? CHUNK : (end - a));
+                mach_vm_size_t out = 0;
+                kern_return_t r2 = mach_vm_read_overwrite(task, (mach_vm_address_t)a,
+                                                          (mach_vm_size_t)n,
+                                                          (mach_vm_address_t)(buf + carry), &out);
+                size_t got = (r2 == KERN_SUCCESS) ? (size_t)out : 0;
+                if (got) {
+                    size_t total = carry + got;
+                    uint64_t base = (uint64_t)(a - carry);
+                    const unsigned char *p = buf;
+                    const unsigned char *e = buf + total;
+                    while (p + 5 <= e && !g_scan_found) {
+                        const unsigned char *hit = memchr(p, 'i', (size_t)(e - p) - 4);
+                        if (!hit) break;
+                        if (hit[1] == 'd' && hit[2] == 'f' && hit[3] == 'v' && hit[4] == ';') {
+                            size_t j = (size_t)(hit - buf);
+                            if (j >= 2 && buf[j - 2] == 0x0A) {
+                                size_t cand_off = j - 2;
+                                size_t avail = total - cand_off;
+                                if (avail > 8192) avail = 8192;
+                                size_t plen = idfv_pb_len(buf + cand_off, avail);
+                                if (plen) {
+                                    if (__sync_bool_compare_and_swap(&g_scan_found, 0, 1)) {
+                                        uint64_t addr = base + (uint64_t)cand_off;
+                                        wlog("[scan] AuthenticationRequest plaintext at 0x%llx len=%zu",
+                                             (unsigned long long)addr, plen);
+                                        int w = write_file_raw("/tmp/mvg_auth_plain.bin", buf + cand_off, plen);
+                                        wlog("[scan] wrote /tmp/mvg_auth_plain.bin (%d bytes)", w);
+                                        for (size_t o = 0; o < plen; o += 64) {
+                                            char line[256];
+                                            int pos = snprintf(line, sizeof(line), "[scan] %04zx ", o);
+                                            for (size_t k = 0; k < 64 && o + k < plen; k++) {
+                                                pos += snprintf(line + pos, sizeof(line) - (size_t)pos,
+                                                                "%02x", buf[cand_off + o + k]);
+                                            }
+                                            wlog("%s", line);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        p = hit + 1;
+                    }
+                    if (total >= OVER) {
+                        carry = OVER;
+                        memmove(buf, buf + total - carry, carry);
+                    } else {
+                        carry = total;
+                    }
+                } else {
+                    carry = 0;
+                }
+                a += n;
+            }
+        }
+        region += size;
+    }
+    free(buf);
+    return g_scan_found;
+}
+
 // ------------------------------------------------------------------ embedded-key scanner
 // The framework decrypts its embedded server RSA public key at runtime (iOS
-// notes: mvg_crypto_init_keys). A background thread sweeps writable memory
-// from before dlopen and dumps every distinct DER SPKI / PKCS#1 / PEM key blob.
+// notes: mvg_crypto_init_keys). A background thread sweeps readable memory
+// from before dlopen and dumps every distinct RSA modulus (PKCS#1 canonical).
 static const unsigned char k_spki_tail[17] = {
     0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00,0x03,0x82
 };
 static const unsigned char k_pkcs1_head[5] = {0x02,0x82,0x01,0x01,0x00};
 static const unsigned char k_pkcs1_head4096[5] = {0x02,0x82,0x02,0x01,0x00};
 static const char k_pem_head[] = "-----BEGIN ";
-#define KEY_SLOTS 16
-static unsigned char g_key_data[KEY_SLOTS][2048];
+#define KEY_SLOTS 64
+static unsigned char g_key_data[KEY_SLOTS][1024];
 static size_t g_key_len[KEY_SLOTS];
+static unsigned char g_key_mod[KEY_SLOTS][512];
+static size_t g_key_modlen[KEY_SLOTS];
 static int g_key_count = 0;
 static int g_pem_count = 0;
 
-static void key_report(const unsigned char *der, size_t len, uint64_t addr, int kind) {
-    if (len < 64 || len > 1200) return;
-    for (int i = 0; i < g_key_count; i++) {
-        if (g_key_len[i] == len && memcmp(g_key_data[i], der, len) == 0) return;
+static int key_canon(const unsigned char *der, size_t len, int kind,
+                     const unsigned char **canon, size_t *canon_len) {
+    if (kind == 2) {
+        if (len < 272 || der[0] != 0x30 || der[1] != 0x82) return 0;
+        *canon = der;
+        *canon_len = len;
+        return 1;
     }
-    if (g_key_count >= KEY_SLOTS) return;
+    if (len < 294 || der[0] != 0x30 || der[1] != 0x82) return 0;
+    size_t inner = ((size_t)der[26] << 8) | der[27];
+    if (len != 28 + inner || der[24] != 0x30 || der[25] != 0x82) return 0;
+    *canon = der + 24;
+    *canon_len = 4 + inner;
+    return 1;
+}
+
+static void key_report(const unsigned char *der, size_t len, uint64_t addr, int kind,
+                       const unsigned char *ctx, size_t ctxlen, uint64_t ctxaddr) {
+    if (len < 64 || len > 1200) return;
+    const unsigned char *canon = NULL;
+    size_t clen = 0;
+    if (!key_canon(der, len, kind, &canon, &clen)) return;
+    if (clen < 260 || clen > 600 || canon[4] != 0x02 || canon[5] != 0x82) return;
+    size_t mfield = ((size_t)canon[6] << 8) | canon[7];
+    if (canon[8] != 0x00 || mfield < 257 || mfield > 513) return;
+    size_t mlen = mfield - 1;
+    const unsigned char *mod = canon + 9;
+    int bits = (int)(mlen * 8);
+    if (bits != 2048 && bits != 4096) return;
+    for (int i = 0; i < g_key_count; i++) {
+        if (g_key_modlen[i] == mlen && memcmp(g_key_mod[i], mod, mlen) == 0) return;
+    }
+    if (g_key_count >= KEY_SLOTS) {
+        static int full_logged = 0;
+        if (!full_logged) {
+            full_logged = 1;
+            wlog("[keyscan] slots full (%d), dropping further keys", KEY_SLOTS);
+        }
+        return;
+    }
     int idx = g_key_count++;
-    memcpy(g_key_data[idx], der, len);
-    g_key_len[idx] = len;
+    if (clen > sizeof(g_key_data[0])) clen = sizeof(g_key_data[0]);
+    memcpy(g_key_data[idx], canon, clen);
+    g_key_len[idx] = clen;
+    memcpy(g_key_mod[idx], mod, mlen);
+    g_key_modlen[idx] = mlen;
     char path[128];
     snprintf(path, sizeof(path), "/tmp/mvg_memkey_%d.bin", idx);
-    int w = write_file_raw(path, der, len);
-    wlog("[keyscan] key#%d kind=%d addr=0x%llx len=%zu wrote=%d path=%s",
-         idx, kind, (unsigned long long)addr, len, w, path);
-    for (size_t o = 0; o < len; o += 64) {
-        char line[256];
-        int pos = snprintf(line, sizeof(line), "[keyscan] k%d %04zx ", idx, o);
-        for (size_t k = 0; k < 64 && o + k < len; k++) {
-            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%02x", der[o + k]);
-        }
-        wlog("%s", line);
+    int w = write_file_raw(path, canon, clen);
+    int kw = -1;
+    char kpath[128];
+    kpath[0] = 0;
+    if (bits == 2048 && ctx && ctxlen > 0) {
+        snprintf(kpath, sizeof(kpath), "/tmp/mvg_keyctx_%d.bin", idx);
+        kw = write_file_raw(kpath, ctx, ctxlen);
     }
+    wlog("[keyscan] key#%d bits=%d kind=%d addr=0x%llx derlen=%zu canon=%zu mod0=%02x%02x wrote=%d path=%s ctxwrote=%d ctx=%s ctxaddr=0x%llx",
+         idx, bits, kind, (unsigned long long)addr, len, clen, mod[0], mod[1], w, path, kw, kpath,
+         (unsigned long long)ctxaddr);
 }
 
 static void pem_report(const unsigned char *p, size_t avail, uint64_t addr) {
@@ -475,6 +667,19 @@ static void pem_report(const unsigned char *p, size_t avail, uint64_t addr) {
          idx, (unsigned long long)addr, len, w, path, preview);
 }
 
+static void key_report_ctx(const unsigned char *buf, size_t total, size_t koff,
+                           uint64_t base, size_t tot, int kind) {
+    const unsigned char *ctx = NULL;
+    size_t ctxlen = 0;
+    uint64_t ctxaddr = 0;
+    if (tot >= 270 && tot <= 294 && koff >= 256 && koff + tot + 256 <= total) {
+        ctx = buf + koff - 256;
+        ctxlen = 512 + tot;
+        ctxaddr = base + (uint64_t)(koff - 256);
+    }
+    key_report(buf + koff, tot, base + (uint64_t)koff, kind, ctx, ctxlen, ctxaddr);
+}
+
 static int scan_keys_pass(void) {
     mach_port_t task = mach_task_self();
     vm_address_t region = 0;
@@ -492,8 +697,10 @@ static int scan_keys_pass(void) {
                                                 (vm_region_info_t)&info, &count);
         if (kr != KERN_SUCCESS) break;
         if (info.is_submap) { depth++; continue; }
-        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)
-            && size >= 64 && size <= (vm_size_t)1024ULL * 1024 * 1024) {
+        int wr = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+        int ro_data = (info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_EXECUTE)
+                      && size <= (vm_size_t)8ULL * 1024 * 1024;
+        if ((wr || ro_data) && size >= 64 && size <= (vm_size_t)128ULL * 1024 * 1024) {
             vm_address_t a = region;
             vm_address_t end = region + size;
             size_t carry = 0;
@@ -519,7 +726,7 @@ static int scan_keys_pass(void) {
                                     buf[i + 24] == 0x02 && buf[i + 25] == 0x82) {
                                     size_t inner = ((size_t)buf[i + 22] << 8) | buf[i + 23];
                                     if (tot == 28 + inner) {
-                                        key_report(buf + i - 4, tot, base + i - 4, 1);
+                                        key_report_ctx(buf, total, i - 4, base, tot, 1);
                                     }
                                 }
                             }
@@ -530,7 +737,7 @@ static int scan_keys_pass(void) {
                                 size_t L = ((size_t)buf[i - 2] << 8) | buf[i - 1];
                                 size_t tot = 4 + L;
                                 if (tot >= 260 && tot <= 1200 && i - 4 + tot <= total) {
-                                    key_report(buf + i - 4, tot, base + i - 4, 2);
+                                    key_report_ctx(buf, total, i - 4, base, tot, 2);
                                 }
                             }
                         } else if (c == '-' && i + 12 < total && memcmp(buf + i, k_pem_head, 11) == 0) {
@@ -566,12 +773,12 @@ static void *key_scan_thread(void *arg) {
 
 static void *auth_scan_thread(void *arg) {
     (void)arg;
-    for (int pass = 0; pass < 1500 && !g_scan_found && !g_scan_stop; pass++) {
-        scan_token_pass();
+    for (int pass = 0; pass < 20000 && !g_scan_found && !g_scan_stop; pass++) {
+        scan_idfv_pass();
         if (g_scan_found) break;
-        usleep(5000);
+        usleep(500);
     }
-    if (!g_scan_found) wlog("[scan] gave up after passes without finding plaintext");
+    if (!g_scan_found) wlog("[scan] gave up without finding plaintext");
     return NULL;
 }
 
@@ -611,6 +818,7 @@ int main(int argc, char **argv) {
             return 3;
         }
         wlog("[harness] dlopen ok %p", h);
+        wlog("[phase] post-dlopen");
         log_addr("[harness] dlopen handle", h);
 
         // Framework image is now loaded (its NSObject category is installed). Touch the
@@ -644,9 +852,11 @@ int main(int argc, char **argv) {
         cfg.cb1 = cb1;
 
         atexit(on_exit_msg);
+        wlog("[phase] pre-init");
         wlog("[harness] calling MvgInit at %p cfg=%p", (void *)fn_init, (void *)&cfg);
         int r = fn_init(&cfg);
         wlog("[harness] MvgInit -> %d", r);
+        wlog("[phase] post-init");
 
         int last = -12345;
         int waited = 0;
@@ -667,16 +877,18 @@ int main(int argc, char **argv) {
 
         g_scan_tok = (const unsigned char *)token;
         g_scan_tok_len = strlen(token);
-        {
+        for (int st = 0; st < 3; st++) {
             pthread_t scan_th;
             if (pthread_create(&scan_th, NULL, auth_scan_thread, NULL) == 0) pthread_detach(scan_th);
         }
+        wlog("[phase] pre-login");
         MvgLoginInfo li;
         li.game_token = token;
         li.gateway_hosts = hosts;
         li.external_sid = NULL;
         int lr = fn_login(&li);
         wlog("[harness] MvgRegisterLogin -> %d", lr);
+        wlog("[phase] post-login-call");
 
         int total = seconds * 10;
         for (int i = 0; i < total; i++) {
