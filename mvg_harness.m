@@ -1133,6 +1133,9 @@ int main(int argc, char **argv) {
             if (pthread_create(&scan_th, NULL, auth_scan_thread, NULL) == 0) pthread_detach(scan_th);
         }
         wlog("[phase] pre-login");
+        void (*fn_set_limbs)(int) = (void (*)(int))dlsym(RTLD_DEFAULT, "mvg_interpose_set_limbs");
+        wlog("[harness] mvg_interpose_set_limbs=%p", (void *)fn_set_limbs);
+        if (fn_set_limbs) fn_set_limbs(1);
         MvgLoginInfo li;
         li.game_token = token;
         li.gateway_hosts = hosts;
@@ -1153,6 +1156,7 @@ int main(int argc, char **argv) {
             }
             if (s == 5 && !rsa5_done) {
                 rsa5_done = 1;
+                if (fn_set_limbs) fn_set_limbs(0);
                 scan_rsa_pass(5);
                 scan_bn_pass(5);
             }
@@ -1168,6 +1172,7 @@ int main(int argc, char **argv) {
             msleep(100);
         }
         wlog("[harness] final state=%d connected=%d", fn_state(), fn_conn ? fn_conn() : -1);
+        if (fn_set_limbs) fn_set_limbs(0);
         if (fn_logout) {
             wlog("[harness] MvgRegisterLogout");
             fn_logout();
