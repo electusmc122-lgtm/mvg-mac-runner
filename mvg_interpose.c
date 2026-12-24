@@ -305,7 +305,7 @@ static unsigned char g_hbn_mods[64][256];
 static int g_hbn_count = 0;
 static unsigned char g_hbn_buf[1024 * 1024];
 
-static void hbn_candidate(uint64_t a, uint64_t dptr, int32_t top, int32_t dmax, int32_t flags) {
+static void hbn_candidate(uint64_t a, uint64_t dptr, int32_t top, int32_t dmax, int32_t flags, int tag) {
     if (top != 32 || dmax < 32 || dmax > 128 || !dptr || (dptr & 7)) return;
     uint64_t words[32];
     if (!safe_read_mem_i(dptr, words, sizeof(words))) return;
@@ -377,7 +377,7 @@ static void hbn_scan(int tag) {
                         uint64_t dptr = 0;
                         memcpy(&dptr, g_hbn_buf + i, 8);
                         uint64_t cand = (uint64_t)(a + i);
-                        if ((cand & 7) == 0) hbn_candidate(cand, dptr, top, dmax, flags);
+                        if ((cand & 7) == 0) hbn_candidate(cand, dptr, top, dmax, flags, tag);
                     }
                 }
                 a += n;
