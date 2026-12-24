@@ -1165,7 +1165,6 @@ int main(int argc, char **argv) {
                 scan_rsa_pass(0);
                 scan_bn_pass(0);
             }
-            if (i < 80 && (i % 3) == 0) scan_bn_pass(100 + i);
             if (s == 0 && (i % 100) == 0) {
                 wlog("[harness] alive t=%.1fs connected=%d", i / 10.0, fn_conn ? fn_conn() : -1);
             }
