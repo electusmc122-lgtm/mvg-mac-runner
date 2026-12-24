@@ -401,7 +401,7 @@ static void hbn_scan(int tag) {
  * around the RSA operation. Inspect freed blocks >=256 B whose first 32
  * words look like an odd 2048-bit modulus (top bit set). The client keypair
  * modulus is known from the plaintext f5, the server modulus is persistent. */
-static unsigned char g_lmods[96][256];
+static unsigned char g_lmods[1024][256];
 static int g_lmod_count = 0;
 
 static void check_rsa_limbs(const void *ptr, size_t sz) {
@@ -418,7 +418,7 @@ static void check_rsa_limbs(const void *ptr, size_t sz) {
     for (int i = 0; i < g_lmod_count; i++) {
         if (memcmp(g_lmods[i], mod, 256) == 0) return;
     }
-    if (g_lmod_count >= 96) return;
+    if (g_lmod_count >= 1024) return;
     int idx = g_lmod_count++;
     memcpy(g_lmods[idx], mod, 256);
     char p[128];
