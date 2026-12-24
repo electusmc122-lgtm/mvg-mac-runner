@@ -914,9 +914,96 @@ static void scan_rsa_pass(int tag) {
     wlog("[rsa] scan tag=%d done regions=%d scanned=%zuMB found_total=%d", tag, regions, scanned / (1024 * 1024), g_rsa_count);
 }
 
+// ------------------------------------------------------------------ BIGNUM scanner (2048-bit RSA moduli)
+// Finds OpenSSL bignum_st structures with top==32 (2048-bit) whose limbs form
+// an odd 2048-bit number with the top bit set (valid RSA modulus shape).
+// Independent of rsa_st/EVP_PKEY layout and of where the RSA_METHOD lives.
+static int g_bn_count = 0;
+static unsigned char g_bn_mods[128][256];
+static unsigned char g_bn_buf[1024 * 1024];
+
+static void bn_candidate(uint64_t a, uint64_t dptr, int32_t top, int32_t dmax, int32_t flags, int tag) {
+    if (top != 32 || dmax < 32 || dmax > 128 || !dptr || (dptr & 7)) return;
+    uint64_t words[32];
+    if (!safe_read_mem(dptr, words, sizeof(words))) return;
+    if (!(words[31] & 0x8000000000000000ULL)) return;
+    if ((words[0] & 1) == 0) return;
+    unsigned char mod[256];
+    for (int k = 0; k < 32; k++) {
+        uint64_t w = words[31 - k];
+        for (int b = 0; b < 8; b++) mod[k * 8 + b] = (unsigned char)(w >> (56 - 8 * b));
+    }
+    for (int i = 0; i < g_bn_count; i++) {
+        if (memcmp(g_bn_mods[i], mod, 256) == 0) return;
+    }
+    if (g_bn_count >= 128) return;
+    int idx = g_bn_count++;
+    memcpy(g_bn_mods[idx], mod, 256);
+    char p[128];
+    snprintf(p, sizeof(p), "/tmp/mvg_bn_%d.mod", idx);
+    write_file_raw(p, mod, 256);
+    wlog("[bn] tag=%d #%d bignum=0x%llx d=0x%llx top=%d dmax=%d flags=%d mod0=%02x%02x%02x%02x%02x%02x%02x%02x",
+         tag, idx, (unsigned long long)a, (unsigned long long)dptr, top, dmax, flags,
+         mod[0], mod[1], mod[2], mod[3], mod[4], mod[5], mod[6], mod[7]);
+}
+
+static void scan_bn_pass(int tag) {
+    mach_port_t task = mach_task_self();
+    vm_address_t region = 0;
+    natural_t depth = 0;
+    const size_t CHUNK = sizeof(g_bn_buf);
+    int regions = 0;
+    size_t scanned = 0;
+    while (1) {
+        vm_size_t size = 0;
+        struct vm_region_submap_info_64 info;
+        memset(&info, 0, sizeof(info));
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = vm_region_recurse_64(task, &region, &size, &depth,
+                                                (vm_region_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        int wr = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+        int ro = (info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_EXECUTE)
+                 && size >= 4096 && size <= (vm_size_t)8ULL * 1024 * 1024;
+        if ((wr || ro) && size >= 48 && size <= (vm_size_t)128ULL * 1024 * 1024) {
+            regions++;
+            vm_address_t a = region, end = region + size;
+            while (a < end) {
+                size_t n = (size_t)((end - a) > CHUNK ? CHUNK : (end - a));
+                mach_vm_size_t out = 0;
+                kern_return_t r2 = mach_vm_read_overwrite(task, (mach_vm_address_t)a, (mach_vm_size_t)n,
+                                                          (mach_vm_address_t)g_bn_buf, &out);
+                size_t got = (r2 == KERN_SUCCESS) ? (size_t)out : 0;
+                if (got) {
+                    scanned += got;
+                    for (size_t i = 0; i + 24 <= got; i += 8) {
+                        int32_t top = 0, dmax = 0, neg = 0, flags = 0;
+                        memcpy(&top, g_bn_buf + i + 8, 4);
+                        if (top != 32) continue;
+                        memcpy(&dmax, g_bn_buf + i + 12, 4);
+                        if (dmax < 32 || dmax > 128) continue;
+                        memcpy(&neg, g_bn_buf + i + 16, 4);
+                        if (neg != 0) continue;
+                        memcpy(&flags, g_bn_buf + i + 20, 4);
+                        if (flags & ~0x0f) continue;
+                        uint64_t dptr = 0;
+                        memcpy(&dptr, g_bn_buf + i, 8);
+                        uint64_t cand = (uint64_t)(a + i);
+                        if ((cand & 7) == 0) bn_candidate(cand, dptr, top, dmax, flags, tag);
+                    }
+                }
+                a += n;
+            }
+        }
+        region += size;
+    }
+    wlog("[bn] scan tag=%d done regions=%d scanned=%zuMB found_total=%d", tag, regions, scanned >> 20, g_bn_count);
+}
+
 static void *key_scan_thread(void *arg) {
     (void)arg;
-    for (int pass = 0; pass < 3 && !g_scan_stop; pass++) {
+    for (int pass = 0; pass < 1 && !g_scan_stop; pass++) {
         scan_keys_pass();
         usleep(2000);
     }
@@ -1036,6 +1123,7 @@ int main(int argc, char **argv) {
             wlog("[harness] no state 7 after %d ms; proceeding to login anyway", waited);
         } else {
             scan_rsa_pass(7);
+            scan_bn_pass(7);
         }
 
         g_scan_tok = (const unsigned char *)token;
@@ -1052,6 +1140,7 @@ int main(int argc, char **argv) {
         int lr = fn_login(&li);
         wlog("[harness] MvgRegisterLogin -> %d", lr);
         wlog("[phase] post-login-call");
+        scan_bn_pass(50);
 
         int total = seconds * 10;
         int rsa5_done = 0;
@@ -1065,11 +1154,14 @@ int main(int argc, char **argv) {
             if (s == 5 && !rsa5_done) {
                 rsa5_done = 1;
                 scan_rsa_pass(5);
+                scan_bn_pass(5);
             }
             if (s == 0 && !rsa5_done) {
                 rsa5_done = 1;
                 scan_rsa_pass(0);
+                scan_bn_pass(0);
             }
+            if (i < 80 && (i % 3) == 0) scan_bn_pass(100 + i);
             if (s == 0 && (i % 100) == 0) {
                 wlog("[harness] alive t=%.1fs connected=%d", i / 10.0, fn_conn ? fn_conn() : -1);
             }
