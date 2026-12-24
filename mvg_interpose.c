@@ -23,6 +23,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <stdint.h>
+#include <malloc/malloc.h>
 
 static int g_fd = -2;
 
@@ -168,6 +170,129 @@ static size_t hook_strnlen(const char *s, size_t maxlen) {
     return n;
 }
 
+/* ------------------------------------------------------------------ auth plaintext capture on free
+ * The framework serializes AuthenticationRequest into a heap buffer, seals it,
+ * then frees the plaintext buffer. Interposing free() lets us inspect any
+ * 512..8192-byte block right before it is released: field 1 is "idfv;<IDFV>||
+ * kcidfv;<hex>", field 4 is the game_token JWT ("eyJ..."), field 5 is the
+ * per-launch client RSA-2048 SPKI base64 ("MIIB..."). No timing race. */
+static volatile int g_auth_found = 0;
+
+static int ir_varint(const unsigned char *b, size_t avail, size_t *pos, uint64_t *v) {
+    uint64_t r = 0;
+    int sh = 0;
+    while (*pos < avail && sh < 64) {
+        unsigned char c = b[(*pos)++];
+        r |= (uint64_t)(c & 0x7f) << sh;
+        if (!(c & 0x80)) {
+            if (v) *v = r;
+            return 1;
+        }
+        sh += 7;
+    }
+    return 0;
+}
+
+static size_t ir_auth_len(const unsigned char *b, size_t avail) {
+    size_t pos = 0, last = 0;
+    int have1 = 0, have4 = 0, have5 = 0, first = 1;
+    while (pos < avail) {
+        uint64_t key = 0, len = 0;
+        if (!ir_varint(b, avail, &pos, &key)) break;
+        if (key == 0 || (key >> 3) == 0 || (key >> 3) > 31) break;
+        unsigned field = (unsigned)(key >> 3);
+        unsigned wire = (unsigned)(key & 7);
+        if (wire == 0) {
+            if (!ir_varint(b, avail, &pos, NULL)) break;
+        } else if (wire == 1) {
+            if (avail - pos < 8) break;
+            pos += 8;
+        } else if (wire == 5) {
+            if (avail - pos < 4) break;
+            pos += 4;
+        } else if (wire == 2) {
+            if (!ir_varint(b, avail, &pos, &len)) break;
+            if (len > (uint64_t)(avail - pos)) break;
+            const unsigned char *val = b + pos;
+            if (field == 1) {
+                if (first) {
+                    if (!(len >= 6 && memcmp(val, "idfv;", 5) == 0)) break;
+                    have1 = 1;
+                } else if (len >= 6 && memcmp(val, "idfv;", 5) == 0) {
+                    have1 = 1;
+                }
+            } else if (field == 4) {
+                if (len >= 64 && val[0] == 'e' && val[1] == 'y' && val[2] == 'J') have4 = 1;
+            } else if (field == 5) {
+                if (len >= 200 && len <= 600 && val[0] == 'M' && val[1] == 'I' &&
+                    val[2] == 'I' && val[3] == 'B') have5 = 1;
+            }
+            pos += (size_t)len;
+        } else {
+            break;
+        }
+        first = 0;
+        last = pos;
+    }
+    if (!(have1 && have4 && have5)) return 0;
+    if (last < 512 || last > 8192) return 0;
+    return last;
+}
+
+static void check_auth_buffer(const void *ptr, size_t alloc_size) {
+    if (g_auth_found || !ptr) return;
+    const unsigned char *b = (const unsigned char *)ptr;
+    size_t lim = alloc_size < 16384 ? alloc_size : 16384;
+    for (size_t i = 0; i + 5 <= lim; i++) {
+        if (b[i] == 'i' && b[i+1] == 'd' && b[i+2] == 'f' && b[i+3] == 'v' && b[i+4] == ';') {
+            if (i >= 2 && b[i-2] == 0x0A) {
+                size_t n = ir_auth_len(b + i - 2, lim - (i - 2));
+                if (n) {
+                    if (!__sync_bool_compare_and_swap(&g_auth_found, 0, 1)) return;
+                    int fd = open("/tmp/mvg_auth_plain.bin", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                    if (fd >= 0) {
+                        size_t off = 0;
+                        const unsigned char *p = b + i - 2;
+                        while (off < n) {
+                            ssize_t w = write(fd, p + off, n - off);
+                            if (w <= 0) break;
+                            off += (size_t)w;
+                        }
+                        close(fd);
+                    }
+                    ilog("[interpose] captured AuthenticationRequest plaintext len=%zu alloc=%zu addr=%p",
+                         n, alloc_size, ptr);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+typedef void (*free_fn_t)(void *);
+static free_fn_t g_real_free = NULL;
+static __thread int t_in_free_hook = 0;
+
+static void hook_free(void *ptr) {
+    if (!g_real_free) {
+        if (t_in_free_hook) return;
+        t_in_free_hook = 1;
+        g_real_free = (free_fn_t)dlsym(RTLD_NEXT, "free");
+        t_in_free_hook = 0;
+        if (!g_real_free) return;
+    }
+    if (ptr && !t_in_free_hook && !g_auth_found) {
+        t_in_free_hook = 1;
+        malloc_zone_t *zone = malloc_zone_from_ptr(ptr);
+        if (zone) {
+            size_t sz = malloc_size(ptr);
+            if (sz >= 512 && sz <= 16384) check_auth_buffer(ptr, sz);
+        }
+        t_in_free_hook = 0;
+    }
+    g_real_free(ptr);
+}
+
 /* Network egress tracer: every connect()/getaddrinfo() the framework issues. */
 typedef int (*connect_fn)(int, const struct sockaddr *, socklen_t);
 static connect_fn g_real_connect = NULL;
@@ -236,6 +361,7 @@ static int hook_getaddrinfo(const char *node, const char *service,
 
 DYLD_INTERPOSE(hook_strlen, strlen)
 DYLD_INTERPOSE(hook_strnlen, strnlen)
+DYLD_INTERPOSE(hook_free, free)
 /* connect/getaddrinfo interpose disabled: adding these two tuples made the
    framework take a ud2 trap at mvg+0x5560a3 right after MvgInit returns.
    Relay.log is the egress witness now. */
@@ -250,5 +376,8 @@ DYLD_INTERPOSE(hook_SecCodeCheckValidityWithErrors, SecCodeCheckValidityWithErro
 
 __attribute__((constructor))
 static void interpose_ctor(void) {
-    ilog("[interpose] loaded pid=%d", getpid());
+    t_in_free_hook = 1;
+    if (!g_real_free) g_real_free = (free_fn_t)dlsym(RTLD_NEXT, "free");
+    t_in_free_hook = 0;
+    ilog("[interpose] loaded pid=%d real_free=%p", getpid(), (void *)g_real_free);
 }
