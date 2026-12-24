@@ -274,13 +274,9 @@ static free_fn_t g_real_free = NULL;
 static __thread int t_in_free_hook = 0;
 
 static void hook_free(void *ptr) {
-    if (!g_real_free) {
-        if (t_in_free_hook) return;
-        t_in_free_hook = 1;
-        g_real_free = (free_fn_t)dlsym(RTLD_NEXT, "free");
-        t_in_free_hook = 0;
-        if (!g_real_free) return;
-    }
+    /* Before our constructor resolved RTLD_NEXT free, drop the call instead of
+       calling dlsym() during dyld binding (re-entering dyld crashed startup). */
+    if (!g_real_free) return;
     if (ptr && !t_in_free_hook && !g_auth_found) {
         t_in_free_hook = 1;
         malloc_zone_t *zone = malloc_zone_from_ptr(ptr);
@@ -376,8 +372,7 @@ DYLD_INTERPOSE(hook_SecCodeCheckValidityWithErrors, SecCodeCheckValidityWithErro
 
 __attribute__((constructor))
 static void interpose_ctor(void) {
-    t_in_free_hook = 1;
-    if (!g_real_free) g_real_free = (free_fn_t)dlsym(RTLD_NEXT, "free");
-    t_in_free_hook = 0;
-    ilog("[interpose] loaded pid=%d real_free=%p", getpid(), (void *)g_real_free);
+    void *sym = dlsym(RTLD_NEXT, "free");
+    if (sym != (void *)&hook_free) g_real_free = (free_fn_t)sym;
+    ilog("[interpose] loaded pid=%d real_free=%p hook=%p", getpid(), sym, (void *)&hook_free);
 }
