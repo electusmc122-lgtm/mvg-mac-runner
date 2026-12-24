@@ -762,9 +762,161 @@ static int scan_keys_pass(void) {
     return 0;
 }
 
+// ------------------------------------------------------------------ OpenSSL 1.1.1i RSA struct scanner
+// mvg statically links OpenSSL 1.1.1i (symbols stripped). Fixed layouts:
+//   bignum_st { BN_ULONG *d; int top; int dmax; int neg; int flags; }  (24 B)
+//   rsa_st    { int pad; int32 version; const RSA_METHOD *meth; ENGINE *engine;
+//               BIGNUM *n; BIGNUM *e; BIGNUM *d; BIGNUM *p; ... }
+// The RSA_METHOD pointer at rsa+0x08 points into the mvg image's static data.
+// Scanning readable memory for image-internal qwords and validating the
+// candidate struct yields every live RSA key (client keypair has d != NULL,
+// embedded server key is public-only).
+static uint64_t g_img_base = 0, g_img_end = 0;
+static int g_rsa_count = 0;
+static unsigned char g_rsa_mods[64][512];
+static size_t g_rsa_modlens[64];
+
+static int safe_read_mem(uint64_t addr, void *out, size_t len) {
+    mach_vm_size_t got = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)addr,
+                                              (mach_vm_size_t)len, (mach_vm_address_t)out, &got);
+    return kr == KERN_SUCCESS && got == len;
+}
+
+static void rsa_candidate(uint64_t a, uint64_t meth, int tag) {
+    unsigned char raw[0x80];
+    if (!safe_read_mem(a, raw, sizeof(raw))) return;
+    uint32_t pad = 0, ver = 0;
+    memcpy(&pad, raw, 4);
+    memcpy(&ver, raw + 4, 4);
+    if (pad != 0 || ver != 0) return;
+    uint64_t engine = 0, n_ptr = 0, e_ptr = 0, d_ptr = 0, p_ptr = 0;
+    memcpy(&engine, raw + 0x10, 8);
+    memcpy(&n_ptr, raw + 0x18, 8);
+    memcpy(&e_ptr, raw + 0x20, 8);
+    memcpy(&d_ptr, raw + 0x28, 8);
+    memcpy(&p_ptr, raw + 0x30, 8);
+    if (!n_ptr || !e_ptr) return;
+    unsigned char nb[24], eb[24];
+    if (!safe_read_mem(n_ptr, nb, sizeof(nb)) || !safe_read_mem(e_ptr, eb, sizeof(eb))) return;
+    uint64_t nd = 0, ed = 0;
+    int32_t ntop = 0, ndmax = 0, nneg = 0, nflags = 0;
+    int32_t etop = 0, edmax = 0, eneg = 0, eflags = 0;
+    memcpy(&nd, nb, 8);
+    memcpy(&ntop, nb + 8, 4); memcpy(&ndmax, nb + 12, 4);
+    memcpy(&nneg, nb + 16, 4); memcpy(&nflags, nb + 20, 4);
+    memcpy(&ed, eb, 8);
+    memcpy(&etop, eb + 8, 4); memcpy(&edmax, eb + 12, 4);
+    memcpy(&eneg, eb + 16, 4); memcpy(&eflags, eb + 20, 4);
+    (void)eflags;
+    if (ntop < 16 || ntop > 64 || nneg != 0 || nd == 0 || ndmax < ntop) return;
+    if (etop != 1 || eneg != 0 || ed == 0 || edmax < 1) return;
+    uint64_t eval = 0;
+    if (!safe_read_mem(ed, &eval, 8)) return;
+    if (eval != 65537 && eval != 17 && eval != 3) return;
+    size_t nbytes = (size_t)ntop * 8;
+    if (nbytes > sizeof(g_rsa_mods[0])) return;
+    unsigned char words[512];
+    if (!safe_read_mem(nd, words, nbytes)) return;
+    unsigned char mod[512];
+    for (int k = 0; k < ntop; k++) {
+        uint64_t w = 0;
+        memcpy(&w, words + (size_t)(ntop - 1 - k) * 8, 8);
+        for (int b = 0; b < 8; b++) mod[k * 8 + b] = (unsigned char)(w >> (56 - 8 * b));
+    }
+    if (mod[0] == 0) return;
+    if ((mod[nbytes - 1] & 1) == 0) return;
+    for (int i = 0; i < g_rsa_count; i++) {
+        if (g_rsa_modlens[i] == nbytes && memcmp(g_rsa_mods[i], mod, nbytes) == 0) return;
+    }
+    if (g_rsa_count >= 64) return;
+    int idx = g_rsa_count++;
+    memcpy(g_rsa_mods[idx], mod, nbytes);
+    g_rsa_modlens[idx] = nbytes;
+    char p[160];
+    snprintf(p, sizeof(p), "/tmp/mvg_rsa_%d.mod", idx);
+    write_file_raw(p, mod, nbytes);
+    snprintf(p, sizeof(p), "/tmp/mvg_rsa_%d.struct", idx);
+    write_file_raw(p, raw, sizeof(raw));
+    snprintf(p, sizeof(p), "/tmp/mvg_rsa_%d.n.bin", idx);
+    unsigned char tmp[536];
+    memcpy(tmp, nb, 24);
+    memcpy(tmp + 24, words, nbytes);
+    write_file_raw(p, tmp, 24 + nbytes);
+    wlog("[rsa] tag=%d #%d rsa=0x%llx meth=0x%llx(moff=0x%llx) e=%llu top=%d dmax=%d nflags=%d priv=%d hasp=%d engine=0x%llx nptr=0x%llx mod0=%02x%02x%02x%02x",
+         tag, idx, (unsigned long long)a, (unsigned long long)meth,
+         (unsigned long long)(meth - g_img_base), (unsigned long long)eval,
+         ntop, ndmax, nflags, d_ptr != 0 ? 1 : 0, p_ptr != 0 ? 1 : 0,
+         (unsigned long long)engine, (unsigned long long)n_ptr, mod[0], mod[1], mod[2], mod[3]);
+}
+
+static void scan_rsa_pass(int tag) {
+    if (!g_img_base) { wlog("[rsa] no image base"); return; }
+    mach_port_t task = mach_task_self();
+    vm_address_t region = 0;
+    natural_t depth = 0;
+    const size_t CHUNK = 1024 * 1024;
+    const size_t OVER = 256;
+    unsigned char *buf = (unsigned char *)malloc(CHUNK + OVER + 32);
+    if (!buf) return;
+    uint64_t lo = g_img_base + 0x1000, hi = g_img_end;
+    int regions = 0;
+    size_t scanned = 0;
+    while (1) {
+        vm_size_t size = 0;
+        struct vm_region_submap_info_64 info;
+        memset(&info, 0, sizeof(info));
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = vm_region_recurse_64(task, &region, &size, &depth,
+                                                (vm_region_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) { depth++; continue; }
+        int wr = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+        int ro = (info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_EXECUTE)
+                 && size <= (vm_size_t)8ULL * 1024 * 1024;
+        if ((wr || ro) && size >= 48 && size <= (vm_size_t)128ULL * 1024 * 1024) {
+            regions++;
+            vm_address_t a = region, end = region + size;
+            size_t carry = 0;
+            while (a < end) {
+                size_t n = (size_t)((end - a) > CHUNK ? CHUNK : (end - a));
+                mach_vm_size_t out = 0;
+                kern_return_t r2 = mach_vm_read_overwrite(task, (mach_vm_address_t)a, (mach_vm_size_t)n,
+                                                          (mach_vm_address_t)(buf + carry), &out);
+                size_t got = (r2 == KERN_SUCCESS) ? (size_t)out : 0;
+                if (got) {
+                    scanned += got;
+                    size_t total = carry + got;
+                    uint64_t abase = (uint64_t)(a - carry);
+                    for (size_t i = 0; i + 8 <= total; i += 8) {
+                        uint64_t v = 0;
+                        memcpy(&v, buf + i, 8);
+                        if (v >= lo && v < hi && i >= 8) {
+                            uint64_t cand = abase + (uint64_t)i - 8;
+                            if ((cand & 7) == 0) rsa_candidate(cand, v, tag);
+                        }
+                    }
+                    if (total >= OVER) {
+                        carry = OVER;
+                        memmove(buf, buf + total - carry, carry);
+                    } else {
+                        carry = total;
+                    }
+                } else {
+                    carry = 0;
+                }
+                a += n;
+            }
+        }
+        region += size;
+    }
+    free(buf);
+    wlog("[rsa] scan tag=%d done regions=%d scanned=%zuMB found_total=%d", tag, regions, scanned / (1024 * 1024), g_rsa_count);
+}
+
 static void *key_scan_thread(void *arg) {
     (void)arg;
-    for (int pass = 0; pass < 6000 && !g_scan_stop; pass++) {
+    for (int pass = 0; pass < 3 && !g_scan_stop; pass++) {
         scan_keys_pass();
         usleep(2000);
     }
@@ -842,6 +994,15 @@ int main(int argc, char **argv) {
              (void *)fn_init, (void *)fn_login, (void *)fn_state, (void *)fn_conn, (void *)fn_logout);
         if (fn_init) log_addr("[harness] MvgInit", (void *)fn_init);
         if (!fn_init || !fn_login || !fn_state) return 4;
+        {
+            Dl_info di;
+            memset(&di, 0, sizeof(di));
+            if (dladdr((void *)fn_init, &di) && di.dli_fbase) {
+                g_img_base = (uint64_t)(uintptr_t)di.dli_fbase;
+                g_img_end = g_img_base + 0x12c5800ULL;
+            }
+            wlog("[harness] image base=0x%llx end=0x%llx", (unsigned long long)g_img_base, (unsigned long long)g_img_end);
+        }
 
         MvgInitCfg cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -873,6 +1034,8 @@ int main(int argc, char **argv) {
         }
         if (last != 7) {
             wlog("[harness] no state 7 after %d ms; proceeding to login anyway", waited);
+        } else {
+            scan_rsa_pass(7);
         }
 
         g_scan_tok = (const unsigned char *)token;
@@ -891,12 +1054,21 @@ int main(int argc, char **argv) {
         wlog("[phase] post-login-call");
 
         int total = seconds * 10;
+        int rsa5_done = 0;
         for (int i = 0; i < total; i++) {
             int s = fn_state();
             if (s != last) {
                 wlog("[harness] state=%d (t=%.1fs) connected=%d", s, i / 10.0,
                      fn_conn ? fn_conn() : -1);
                 last = s;
+            }
+            if (s == 5 && !rsa5_done) {
+                rsa5_done = 1;
+                scan_rsa_pass(5);
+            }
+            if (s == 0 && !rsa5_done) {
+                rsa5_done = 1;
+                scan_rsa_pass(0);
             }
             if (s == 0 && (i % 100) == 0) {
                 wlog("[harness] alive t=%.1fs connected=%d", i / 10.0, fn_conn ? fn_conn() : -1);
